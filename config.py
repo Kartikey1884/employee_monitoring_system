@@ -39,9 +39,9 @@ class Paths:
 
 @dataclass
 class DetectionConfig:
-    model_path: str = "yolo11s.pt"
+    model_path: str = "yolo11l.pt"
     device: str = "auto"
-    confidence: float = 0.45
+    confidence: float = 0.28
     iou: float = 0.5
     image_size: int = 640
     max_detections: int = 300
@@ -51,12 +51,15 @@ class DetectionConfig:
     class_names: Dict[int, str] = field(
         default_factory=lambda: {0: "person"}
     )
+    remote_endpoint: Optional[str] = None
+    remote_timeout: float = 6.0
+
 
 @dataclass
 class TrackingConfig:
     tracker: str = "bytetrack"
     track_activation_threshold: float = 0.25
-    lost_track_buffer: int = 30
+    lost_track_buffer: int = 60
     minimum_matching_threshold: float = 0.8
     frame_rate: int = 30
     minimum_consecutive_frames: int = 3
@@ -65,7 +68,8 @@ class TrackingConfig:
 class ReIDConfig:
     enabled: bool = True
     similarity_threshold: float = 0.68
-    model_name: str = "mobilenet_v3_large"
+    # model_name: str = "mobilenet_v3_large"
+    model_name: str="osnet_ain_x1_0"
     feature_dim: int = 960
     max_gallery_size: int = 2000
     crop_min_size: int = 32

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import numpy as np
 
@@ -83,6 +83,9 @@ class DetectionAnnotator:
             role = getattr(tstate, "role", None)
             if tstate and getattr(tstate, "global_person", None):
                 role = tstate.global_person.role or role
+
+            if role == "non_human" or (tstate and not tstate.active):
+                continue
 
             color = self._color_for(det.class_id, det.tracker_id, role=role)
             cv2.rectangle(canvas, (x1, y1), (x2, y2), color, self.thickness)

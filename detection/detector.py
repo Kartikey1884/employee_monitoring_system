@@ -1,11 +1,13 @@
-from __future__ import annotations
-
+import os
 import time
+import cv2
+import requests
 from pathlib import Path
 from typing import List, Optional
 
 import numpy as np
-
+# pyrefly: ignore [missing-import]
+from ultralytics import YOLO
 from config import Config, get_config
 from detection.detections import Detections
 from utils.logger import get_logger
@@ -16,8 +18,17 @@ logger = get_logger(__name__)
 def resolve_device(requested: str) -> str:
     requested = (requested or "auto").lower()
     if requested != "auto":
+        if "cuda" in requested:
+            try:
+                import torch
+                if not torch.cuda.is_available():
+                    logger.warning("CUDA device '%s' requested but not available locally; falling back to CPU.", requested)
+                    return "cpu"
+            except Exception:
+                return "cpu"
         return requested
     try:
+        # pyrefly: ignore [missing-import]
         import torch
 
         if torch.cuda.is_available():
@@ -36,7 +47,23 @@ class YOLODetector:
         self.device: str = resolve_device(self.det_cfg.device)
         self._model = None
         self._class_names: dict[int, str] = dict(self.det_cfg.class_names)
-        if autoload:
+        
+        # Remote GPU configuration
+        self.remote_endpoint: Optional[str] = (
+            self.det_cfg.remote_endpoint
+            or os.environ.get("GPU_ENDPOINT_URL")
+            or os.environ.get("CAFE_DETECTION_REMOTE_ENDPOINT")
+        )
+        if self.remote_endpoint:
+            self.remote_endpoint = self.remote_endpoint.strip()
+            if not self.remote_endpoint.endswith("/detect") and not self.remote_endpoint.endswith("/predict"):
+                self.remote_endpoint = self.remote_endpoint.rstrip("/") + "/detect"
+            logger.info("YOLODetector configured with Remote GPU Endpoint: %s", self.remote_endpoint)
+
+        self._session: Optional[requests.Session] = None
+        self._remote_failed_count: int = 0
+
+        if autoload and not self.remote_endpoint:
             self.load()
 
 
@@ -110,7 +137,7 @@ class YOLODetector:
 
     def _run_inference(self, frame: np.ndarray, persist: bool, use_tracker: bool):
         assert self._model is not None
-        classes: Optional[List[int]] = self.det_cfg.target_classes or None
+        classes: List[int] = self.det_cfg.target_classes if (self.det_cfg.target_classes is not None and len(self.det_cfg.target_classes) > 0) else [0]
         common = dict(
             conf=self.det_cfg.confidence,
             iou=self.det_cfg.iou,
@@ -120,14 +147,149 @@ class YOLODetector:
             device=self.device,
             verbose=False,
         )
-        if self.det_cfg.half_precision:
+        if self.det_cfg.half_precision or ("cuda" in str(self.device).lower() and self.device != "cpu"):
             common["half"] = True
         if use_tracker:
             tracker_cfg = f"{self.config.tracking.tracker}.yaml"
             return self._model.track(frame, persist=persist, tracker=tracker_cfg, **common)
         return self._model.predict(frame, **common)
 
+    def _get_session(self) -> requests.Session:
+        if self._session is None:
+            self._session = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(
+                pool_connections=10,
+                pool_maxsize=20,
+                max_retries=1,
+            )
+            self._session.mount("http://", adapter)
+            self._session.mount("https://", adapter)
+        return self._session
+
+    def check_remote_health(self) -> bool:
+        """Pings the remote GPU server home or status endpoint to verify connectivity."""
+        if not self.remote_endpoint:
+            return False
+        try:
+            base_url = self.remote_endpoint.rsplit("/", 1)[0]
+            session = self._get_session()
+            resp = session.get(f"{base_url}/", timeout=3.0)
+            if resp.status_code == 200:
+                logger.info("Remote GPU server ping successful: %s", resp.json())
+                return True
+        except Exception as exc:
+            logger.warning("Remote GPU health check failed: %s", exc)
+        return False
+
+    def _predict_remote(self, frame: np.ndarray) -> Optional[Detections]:
+        if not self.remote_endpoint:
+            return None
+        try:
+            success, encoded_img = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+            if not success:
+                logger.warning("Failed to encode frame for remote GPU inference.")
+                return None
+
+            session = self._get_session()
+            timeout = getattr(self.det_cfg, "remote_timeout", 6.0)
+            files = {"file": ("frame.jpg", encoded_img.tobytes(), "image/jpeg")}
+            params = {
+                "confidence": float(self.det_cfg.confidence),
+                "conf": float(self.det_cfg.confidence),
+                "iou": float(getattr(self.det_cfg, "iou", 0.45)),
+                "imgsz": int(self.det_cfg.image_size),
+            }
+
+            resp = session.post(self.remote_endpoint, files=files, params=params, timeout=timeout)
+            if resp.status_code != 200:
+                if self._remote_failed_count < 3:
+                    logger.warning("Remote GPU returned HTTP %s: %s", resp.status_code, resp.text[:200])
+                    self._remote_failed_count += 1
+                return None
+
+            data = resp.json()
+            if self._remote_failed_count > 0:
+                logger.info("Remote GPU inference connection restored.")
+            self._remote_failed_count = 0
+
+            xyxy_list = []
+            conf_list = []
+            cls_list = []
+
+            # Format A: Columnar layout {"boxes": [...], "conf": [...], "class_id": [...]}
+            if "boxes" in data and isinstance(data["boxes"], list):
+                raw_boxes = data["boxes"]
+                raw_confs = data.get("conf", data.get("confidence", []))
+                raw_classes = data.get("class_id", data.get("classes", []))
+                for i, b in enumerate(raw_boxes):
+                    if isinstance(b, (list, tuple)) and len(b) >= 4:
+                        xyxy_list.append([float(c) for c in b[:4]])
+                        c_val = float(raw_confs[i]) if (isinstance(raw_confs, (list, tuple)) and i < len(raw_confs)) else 1.0
+                        cls_val = int(raw_classes[i]) if (isinstance(raw_classes, (list, tuple)) and i < len(raw_classes)) else 0
+                        conf_list.append(c_val)
+                        cls_list.append(cls_val)
+            else:
+                # Format B: List of detections / objects
+                boxes_raw = data.get("detections", data.get("predictions", []))
+                if isinstance(boxes_raw, list):
+                    for item in boxes_raw:
+                        if isinstance(item, dict):
+                            bbox = item.get("bbox") or item.get("box") or item.get("xyxy")
+                            conf = float(item.get("confidence", item.get("conf", 1.0)))
+                            cls_id = int(item.get("class_id", item.get("class", 0)))
+                        elif isinstance(item, (list, tuple)) and len(item) >= 4:
+                            bbox = item[:4]
+                            conf = float(item[4]) if len(item) > 4 else 1.0
+                            cls_id = int(item[5]) if len(item) > 5 else 0
+                        else:
+                            continue
+
+                        if bbox and len(bbox) == 4:
+                            xyxy_list.append([float(c) for c in bbox])
+                            conf_list.append(conf)
+                            cls_list.append(cls_id)
+
+            if not xyxy_list:
+                return Detections.empty(class_names=self._class_names)
+
+            xyxy_arr = np.array(xyxy_list, dtype=np.float32)
+            conf_arr = np.array(conf_list, dtype=np.float32)
+            cls_arr = np.array(cls_list, dtype=np.int32)
+
+            w = xyxy_arr[:, 2] - xyxy_arr[:, 0]
+            h = xyxy_arr[:, 3] - xyxy_arr[:, 1]
+            aspect_ratio = h / np.maximum(w, 1.0)
+            area = w * h
+
+            human_mask = (
+                (cls_arr == 0)
+                & (aspect_ratio >= 1.05)
+                & (aspect_ratio <= 4.2)
+                & (h >= 50)
+                & (area >= 1500)
+            )
+            if not np.any(human_mask):
+                return Detections.empty(class_names=self._class_names)
+
+            return Detections(
+                xyxy=xyxy_arr[human_mask],
+                confidence=conf_arr[human_mask],
+                class_id=cls_arr[human_mask],
+                tracker_id=None,
+                class_names=self._class_names,
+            )
+        except Exception as exc:
+            if self._remote_failed_count < 3:
+                logger.warning("Remote GPU inference request failed (%s). Falling back to local model.", exc)
+                self._remote_failed_count += 1
+            return None
+
     def predict(self, frame: np.ndarray) -> Detections:
+        if self.remote_endpoint:
+            remote_res = self._predict_remote(frame)
+            if remote_res is not None:
+                return remote_res
+
         if self._model is None:
             self.load()
         results = self._run_inference(frame, persist=False, use_tracker=False)
@@ -135,11 +297,17 @@ class YOLODetector:
         return Detections.from_ultralytics(result, class_names=self._class_names)
 
     def predict_tracked(self, frame: np.ndarray, persist: bool = True) -> Detections:
+        if self.remote_endpoint:
+            remote_res = self._predict_remote(frame)
+            if remote_res is not None:
+                return remote_res
+
         if self._model is None:
             self.load()
         results = self._run_inference(frame, persist=persist, use_tracker=True)
         result = results[0]
         return Detections.from_ultralytics(result, class_names=self._class_names)
+
 
     def warmup(self, image_size: Optional[int] = None) -> float:
         size = image_size or self.det_cfg.image_size

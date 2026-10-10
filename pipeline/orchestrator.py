@@ -83,6 +83,10 @@ class AnalyticsOrchestrator:
         self.queues = QueueAnalytics(self.config, db=db, session_id=self.session_id)
         self.trajectory = TrajectoryRenderer(self.config)
 
+        if self.db and hasattr(self.engine, "set_exclusion_zones"):
+            ex_zones = [z.points for z in self.db.get_zones(zone_type="exclusion") if z.points]
+            self.engine.set_exclusion_zones(ex_zones)
+
         self.heatmap_customer: Optional[HeatmapGenerator] = None
         self.heatmap_staff: Optional[HeatmapGenerator] = None
 
@@ -275,6 +279,9 @@ class AnalyticsOrchestrator:
         self.tables.reload_tables()
         self.queues.reload_queues()
         self.classifier.reload_zones()
+        if self.db and hasattr(self.engine, "set_exclusion_zones"):
+            ex_zones = [z.points for z in self.db.get_zones(zone_type="exclusion") if z.points]
+            self.engine.set_exclusion_zones(ex_zones)
 
     def finalize(self) -> None:
         self.customer.finalize()

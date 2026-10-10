@@ -17,6 +17,7 @@ _ZONE_COLORS = {
     "staff": "#FDCB6E",
     "roi": "#6C5CE7",
     "line": "#00CEC9",
+    "exclusion": "#D63031",
 }
 
 
@@ -128,8 +129,8 @@ def _zone_editor(db) -> None:
     h, w = frame.shape[:2]
 
     c1, c2, c3 = st.columns([2, 1, 1])
-    name = c1.text_input("Zone name", placeholder="e.g. Table 3 / Cashier")
-    ztype = c2.selectbox("Type", ["table", "queue", "staff", "roi", "line"])
+    name = c1.text_input("Zone name", placeholder="e.g. Table 3 / TV Screen")
+    ztype = c2.selectbox("Type", ["table", "queue", "staff", "roi", "line", "exclusion"])
     kind = "counter"
     reserved = False
     if ztype == "queue":

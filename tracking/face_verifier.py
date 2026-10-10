@@ -34,7 +34,25 @@ class FacePoseVerifier:
         self._frontal_cascade: Optional[cv2.CascadeClassifier] = None
         self._profile_cascade: Optional[cv2.CascadeClassifier] = None
         self._alt_cascade: Optional[cv2.CascadeClassifier] = None
+        self._yunet: Optional[Any] = None
+        self._init_yunet()
         self._init_cascades()
+
+    def _init_yunet(self) -> None:
+        try:
+            model_path = os.path.join(os.path.dirname(__file__), "..", "models", "face_detection_yunet.onnx")
+            model_path = os.path.abspath(model_path)
+            if os.path.exists(model_path) and hasattr(cv2, "FaceDetectorYN"):
+                self._yunet = cv2.FaceDetectorYN.create(
+                    model=model_path,
+                    config="",
+                    input_size=(160, 160),
+                    score_threshold=0.50,
+                    nms_threshold=0.3,
+                )
+                logger.info("YuNet ONNX deep face detector initialized.")
+        except Exception as exc:
+            logger.debug("YuNet initialization failed: %s", exc)
 
     def _init_cascades(self) -> None:
         try:
@@ -97,7 +115,31 @@ class FacePoseVerifier:
             total_pixels = face_roi.shape[0] * face_roi.shape[1]
             skin_ratio = float(skin_pixels) / max(1, total_pixels)
 
-        # 2. Multi-scale Haar Face Cascade Detection
+        # 2. Deep Neural Face Detection via YuNet (State-of-the-art accuracy)
+        if self._yunet is not None:
+            try:
+                rh, rw = head_region.shape[:2]
+                if rh >= 24 and rw >= 24:
+                    self._yunet.setInputSize((rw, rh))
+                    _, yfaces = self._yunet.detect(head_region)
+                    if yfaces is not None and len(yfaces) > 0:
+                        best = max(yfaces, key=lambda f: float(f[14]) if len(f) > 14 else float(f[4]))
+                        fx, fy, fw, fh = int(best[0]), int(best[1]), int(best[2]), int(best[3])
+                        score = float(best[14]) if len(best) > 14 else float(best[4])
+                        if score >= 0.45:
+                            return FacePoseResult(
+                                has_face=True,
+                                is_frontal_or_profile=True,
+                                orientation="FRONTAL",
+                                face_score=score,
+                                skin_ratio_upper=max(skin_ratio, 0.20),
+                                face_box_crop=(max(0, fx), max(0, fy), min(w, fx + fw), min(h, fy + fh)),
+                                details=f"YuNet deep face confirmed (conf: {score:.1%})",
+                            )
+            except Exception as exc:
+                logger.debug("YuNet execution error: %s", exc)
+
+        # 3. Multi-scale Haar Face Cascade Detection (Fallback)
         gray_head = cv2.cvtColor(head_region, cv2.COLOR_BGR2GRAY)
         gray_head = cv2.equalizeHist(gray_head)
 
@@ -170,20 +212,7 @@ class FacePoseVerifier:
                 details=f"Face cascade matched ({orientation}, skin ratio: {skin_ratio:.1%})",
             )
 
-        # If cascade missed due to blur/lighting, but skin tone is prominent in facial center:
-        if skin_ratio >= 0.24:
-            # High frontal facial skin probability
-            return FacePoseResult(
-                has_face=True,
-                is_frontal_or_profile=True,
-                orientation="FRONTAL",
-                face_score=min(0.85, 0.50 + (skin_ratio * 0.40)),
-                skin_ratio_upper=skin_ratio,
-                face_box_crop=(face_x1, face_y1, face_x2, face_y2),
-                details=f"Facial skin distribution matched (skin ratio: {skin_ratio:.1%})",
-            )
-
-        # Otherwise, the view is from the BACKSIDE or OVERHEAD (Hair/Scalp/Collar only)
+        # No genuine facial landmarks or face pattern detected (YuNet and Cascades negative)
         orientation = "OVERHEAD" if is_overhead else "BACKSIDE"
         return FacePoseResult(
             has_face=False,
@@ -192,5 +221,5 @@ class FacePoseVerifier:
             face_score=0.0,
             skin_ratio_upper=skin_ratio,
             face_box_crop=None,
-            details=f"Backside / Overhead view detected (skin ratio: {skin_ratio:.1%}, no face)",
+            details=f"No facial structure verified (skin ratio: {skin_ratio:.1%}, no face detected)",
         )

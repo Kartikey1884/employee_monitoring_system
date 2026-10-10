@@ -56,8 +56,13 @@ class DetectionEngine:
         self.annotator = annotator or DetectionAnnotator(self.config, color_by="track")
         self._fps = FPSMeter(window=fps_window)
         self._last_tracked: Detections = Detections.empty(self.detector.class_names)
+        self._exclusion_zones: List[np.ndarray] = []
         logger.info("DetectionEngine ready (device=%s).", self.detector.device)
 
+    def set_exclusion_zones(self, zones: List[List[Any]]) -> None:
+        """Sets polygon coordinates for areas to exclude from detection (e.g. TV screens)."""
+        self._exclusion_zones = [np.array(pts, dtype=np.int32) for pts in zones if len(pts) >= 3]
+        logger.info("DetectionEngine loaded %d exclusion zones.", len(self._exclusion_zones))
 
     def _infer(self, frame: np.ndarray) -> Detections:
         resize_width = self.config.performance.resize_width
@@ -69,6 +74,24 @@ class DetectionEngine:
             dets = dets.scale(scale_x, scale_y)
         else:
             dets = self.detector.predict(frame)
+
+        # Filter out detections located inside exclusion zones (e.g. TV screens)
+        if self._exclusion_zones and len(dets) > 0:
+            import cv2
+            keep = []
+            for i, box in enumerate(dets.xyxy):
+                cx = float(box[0] + box[2]) / 2.0
+                cy = float(box[1] + box[3]) / 2.0
+                in_exclusion = False
+                for poly in self._exclusion_zones:
+                    if cv2.pointPolygonTest(poly, (cx, cy), False) >= 0:
+                        in_exclusion = True
+                        break
+                if not in_exclusion:
+                    keep.append(i)
+            if len(keep) < len(dets):
+                dets = dets[np.array(keep, dtype=np.int32)] if len(keep) > 0 else Detections.empty(dets.class_names)
+
         return self.tracker.update(dets)
 
     def process(

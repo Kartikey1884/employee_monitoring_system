@@ -1,5 +1,6 @@
 from __future__ import annotations
-
+# pyrefly: ignore [missing-import]
+import torch
 import base64
 import os
 import time
@@ -7,6 +8,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+# pyrefly: ignore [missing-import]
+import torchvision.models as models
+# pyrefly: ignore [missing-import]
+import torchvision.transforms as transforms 
 
 import cv2
 import numpy as np
@@ -127,18 +132,25 @@ class ReIDFeatureExtractor:
         self._torch_model = None
         self._torch_transforms = None
         self._device = "cpu"
+        try:
+            
+            if torch.cuda.is_available() and getattr(self.config.detection, "device", "auto") != "cpu":
+                self._device = "cuda:0"
+        except Exception:
+            self._device = "cpu"
         self._init_model()
 
     def _init_model(self) -> None:
         try:
-            import torch
-            import torchvision.models as models
-            import torchvision.transforms as transforms
-
             weights = models.MobileNet_V3_Small_Weights.DEFAULT
             model = models.mobilenet_v3_small(weights=weights)
             model.classifier = torch.nn.Identity()
             model.eval()
+            try:
+                model.to(self._device)
+            except Exception:
+                self._device = "cpu"
+                model.to("cpu")
             self._torch_model = model
             self._torch_transforms = transforms.Compose([
                 transforms.ToPILImage(),
@@ -149,7 +161,7 @@ class ReIDFeatureExtractor:
                     std=[0.229, 0.224, 0.225],
                 ),
             ])
-            logger.info("ReID PyTorch MobileNetV3 feature extractor loaded.")
+            logger.info("ReID PyTorch MobileNetV3 feature extractor loaded on %s.", self._device)
         except Exception as exc:
             logger.warning(
                 "Could not initialize PyTorch ReID model (%s). Using spatial clothing color descriptor.",
@@ -194,10 +206,8 @@ class ReIDFeatureExtractor:
         deep_feat = np.zeros(576, dtype=np.float32)
         if self._torch_model is not None:
             try:
-                import torch
-
                 rgb_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
-                tensor = self._torch_transforms(rgb_crop).unsqueeze(0)
+                tensor = self._torch_transforms(rgb_crop).unsqueeze(0).to(self._device)
                 with torch.no_grad():
                     deep_raw = self._torch_model(tensor).cpu().numpy().flatten()
                 norm = np.linalg.norm(deep_raw)

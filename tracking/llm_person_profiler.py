@@ -176,6 +176,9 @@ class LLMPersonProfiler:
         self._executor_lock = threading.Lock()
         self._pending_tasks: set[str] = set()
 
+        from tracking.face_verifier import FacePoseVerifier
+        self.face_verifier = FacePoseVerifier()
+
     def fetch_available_models(self, provider: str, api_key: str, base_url: str = "") -> List[str]:
         """Queries the provider's API to get all currently active models."""
         provider = provider.lower().strip()
@@ -922,22 +925,28 @@ class LLMPersonProfiler:
         aspect_ratio = h / max(w, 1)
         is_partial_head = (aspect_ratio < 1.35 or h < 85)
 
-        # Detect non-human artifacts (animals on TV, wide objects, posters)
-        is_non_human = (aspect_ratio < 0.90) or (h < 40 and w < 30)
+        # 1. Face & Body Orientation Analysis
+        face_res = self.face_verifier.detect_face_and_pose(crop)
 
-        if is_non_human:
+        # 2. Geometric Human Posture Check:
+        # Standing humans: aspect ratio ~1.5 - 3.8
+        # Seated/crouched humans: aspect ratio ~0.90 - 1.6
+        # Reject extreme horizontal artifacts (< 0.90), extreme needle artifacts (> 4.5), or tiny blobs (< 40px)
+        is_bad_geometry = (aspect_ratio < 0.88) or (aspect_ratio > 4.5) or (h < 40) or (h * w < 1000)
+
+        if is_bad_geometry:
             is_human = False
             is_tv_or_animal = True
-            upper_desc = "Non-human object"
-            lower_desc = "Non-human object"
+            upper_desc = "Non-human / Artifact"
+            lower_desc = "Non-human / Artifact"
             upper_color = "Unknown"
             lower_color = "Unknown"
             accessories = []
             build_str = "Non-human"
             suggested_role = "non_human"
-            role_conf = 0.90
-            role_reason = "Non-human aspect ratio / TV screen artifact"
-            summary = "Non-human object / TV screen video detected"
+            role_conf = 0.98
+            role_reason = f"Abnormal dimensions (AR: {aspect_ratio:.2f}, h: {h})"
+            summary = "Non-human artifact (Abnormal dimensions)"
         elif is_partial_head:
             is_human = True
             is_tv_or_animal = False

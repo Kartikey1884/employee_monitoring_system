@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Any
 
 from config import Config, get_config
 from detection.detections import Detections
@@ -177,7 +177,12 @@ class TrackManager:
                         state.global_person = gp
                         state.global_id = gp.global_id if gp else None
                         state.role = gp.role if gp else "visitor"
-                        logger.info("Confirmed Track %d as %s (%s).", tid, state.global_id, state.role)
+                        if gp and (gp.role == "non_human" or not gp.is_active):
+                            state.active = False
+                            state.role = "non_human"
+                            logger.info("🚫 Deactivated Track %d as non-human artifact.", tid)
+                        else:
+                            logger.info("Confirmed Track %d as %s (%s).", tid, state.global_id, state.role)
                     elif state.global_person is not None:
                         gp = self.gallery.update_active_person_appearance(frame, det.box, tid, ts)
                         if gp is not None and gp.role != state.role:
@@ -194,7 +199,7 @@ class TrackManager:
                 self.gallery.on_track_lost(tid)
                 logger.debug("Track %d exited (lost > %d frames).", tid, self.lost_buffer)
 
-        active = [s for s in self._states.values() if s.active]
+        active = [s for s in self._states.values() if s.active and s.role != "non_human"]
         return TrackFrameResult(
             timestamp=ts,
             frame_index=frame_index,

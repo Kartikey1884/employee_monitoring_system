@@ -63,18 +63,25 @@ class CustomerAnalytics(BaseAnalyzer):
         self._open_visits: Dict[int, int] = {}
 
 
+    def _matches_role(self, role: str) -> bool:
+        if role == self.role:
+            return True
+        if self.role in ("customer", "visitor") and role in ("customer", "visitor"):
+            return True
+        return False
+
     def update(self, track_result: TrackFrameResult) -> None:
-        active = [t for t in track_result.active_tracks if t.role == self.role]
+        active = [t for t in track_result.active_tracks if self._matches_role(t.role)]
         self._current = len(active)
         self._occupancy.add(self._current)
 
         for track in track_result.entered_tracks:
-            if track.role != self.role:
+            if not self._matches_role(track.role):
                 continue
             self._on_entry(track)
 
         for track in track_result.exited_tracks:
-            if track.role != self.role:
+            if not self._matches_role(track.role):
                 continue
             self._on_exit(track)
 

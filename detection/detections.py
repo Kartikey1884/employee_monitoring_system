@@ -101,6 +101,35 @@ class Detections:
         tracker_id = None
         if getattr(boxes, "id", None) is not None:
             tracker_id = boxes.id.cpu().numpy().astype(np.int32)
+
+        # STRICT HUMAN-ONLY FILTERING:
+        # 1. Enforce class 0 (Person only - reject animals, birds, vehicles, furniture)
+        # 2. Enforce human anatomical geometry:
+        #    - Standing/walking humans in CCTV have vertical aspect ratio (Height >= 1.10 * Width).
+        #    - Discards horizontal bounding boxes (quadrupeds/dogs/cats/birds on ground where W >= H)
+        #    - Minimum height and area to eliminate small birds/insects/distant motion noise.
+        w = xyxy[:, 2] - xyxy[:, 0]
+        h = xyxy[:, 3] - xyxy[:, 1]
+        aspect_ratio = h / np.maximum(w, 1.0)
+        area = w * h
+
+        human_mask = (
+            (cls_id == 0)
+            & (aspect_ratio >= 1.05)
+            & (aspect_ratio <= 4.2)
+            & (h >= 50)
+            & (area >= 1500)
+        )
+
+        if not np.any(human_mask):
+            return cls.empty(names)
+
+        xyxy = xyxy[human_mask]
+        conf = conf[human_mask]
+        cls_id = cls_id[human_mask]
+        if tracker_id is not None:
+            tracker_id = tracker_id[human_mask]
+
         return cls(
             xyxy=xyxy,
             confidence=conf,
