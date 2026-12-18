@@ -35,8 +35,8 @@ class DetectionAnnotator:
         self.thickness = thickness
 
     def _color_for(self, class_id: int, tracker_id: Optional[int], role: Optional[str] = None) -> Color:
-        if role == "sales_person":
-            return (46, 204, 113)  # Emerald Green for Sales
+        if role in ("sales_person", "staff"):
+            return (46, 204, 113)  # Emerald Green for Employee / Sales / Staff
         elif role == "visitor":
             return (155, 89, 182)  # Purple for Visitor
         key = tracker_id if (self.color_by == "track" and tracker_id is not None) else class_id
@@ -90,6 +90,14 @@ class DetectionAnnotator:
             color = self._color_for(det.class_id, det.tracker_id, role=role)
             cv2.rectangle(canvas, (x1, y1), (x2, y2), color, self.thickness)
 
+            # Draw face recognition bounding box when available
+            face_box = getattr(tstate, "face_box", None) if tstate is not None else None
+            if face_box is not None and len(face_box) == 4:
+                fx1, fy1, fx2, fy2 = (int(v) for v in face_box)
+                if fx2 > fx1 and fy2 > fy1:
+                    face_color = (0, 215, 255) if getattr(tstate, "employee_code", None) else (201, 206, 0)
+                    cv2.rectangle(canvas, (fx1, fy1), (fx2, fy2), face_color, 2)
+
             label = self._label_for(
                 det.class_name,
                 det.class_id,
@@ -98,6 +106,51 @@ class DetectionAnnotator:
                 track_state=tstate,
             )
             img_utils.draw_label(canvas, label, (x1, max(y1, 14)), color)
+        return canvas
+
+    def annotate_seats(
+        self,
+        frame: np.ndarray,
+        seat_states: Any,
+        copy: bool = False,
+    ) -> np.ndarray:
+        """Overlay color-coded seat zones and live seat-time timers onto a frame."""
+        if not seat_states:
+            return frame
+        canvas = frame.copy() if copy else frame
+
+        color_map = {
+            "on_seat": (46, 204, 113),      # Green
+            "grace": (15, 196, 241),        # Amber
+            "debounce": (230, 176, 52),     # Soft Blue
+            "away": (117, 118, 255),        # Coral / Red
+            "unoccupied": (166, 165, 149),  # Slate Gray
+        }
+
+        for seat in seat_states:
+            pts = getattr(seat, "polygon", None)
+            if not pts or len(pts) < 3:
+                continue
+            state = getattr(seat, "state", "unoccupied")
+            color = color_map.get(state, (166, 165, 149))
+            alpha = 0.20 if state in ("on_seat", "away") else 0.12
+
+            sec = int(getattr(seat, "total_on_seat_seconds", 0.0))
+            m, rsec = divmod(sec, 60)
+            h, m = divmod(m, 60)
+            dur_str = f"{h}h {m}m" if h > 0 else (f"{m}m {rsec}s" if m > 0 else f"{rsec}s")
+            owner = getattr(seat, "employee_name", "") or getattr(seat, "name", "")
+            status_tag = getattr(seat, "live_status_label", state.title())
+            label = f"{seat.name} ({owner}): {status_tag} | {dur_str}"
+
+            img_utils.draw_polygon(
+                canvas,
+                pts,
+                color=color,
+                thickness=2,
+                fill_alpha=alpha,
+                label=label,
+            )
         return canvas
 
     def annotate_count(

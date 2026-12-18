@@ -107,7 +107,7 @@ def render_llm_config_card(cfg: Optional[Config] = None, db: Optional[Any] = Non
         c_fetch, c_test, c_save = st.columns([1, 1, 1])
         with c_fetch:
             if provider_key in ["groq", "gemini", "openai", "ollama"]:
-                if st.button("🔄 Fetch Live Models", use_container_width=True, key=f"fetch_btn_{provider_key}"):
+                if st.button("🔄 Fetch Live Models", width="stretch", key=f"fetch_btn_{provider_key}"):
                     if not api_key and provider_key != "ollama":
                         st.warning("Please enter your API Key first.")
                     else:
@@ -122,7 +122,7 @@ def render_llm_config_card(cfg: Optional[Config] = None, db: Optional[Any] = Non
                                 st.error("Could not fetch models. Verify API Key.")
 
         with c_test:
-            if st.button("🧪 Test Connection", use_container_width=True, key=f"test_btn_{provider_key}"):
+            if st.button("🧪 Test Connection", width="stretch", key=f"test_btn_{provider_key}"):
                 with st.spinner(f"Testing {selected_disp} ({model_name})..."):
                     profiler = LLMPersonProfiler(cfg)
                     success, msg = profiler.test_connection(
@@ -137,25 +137,28 @@ def render_llm_config_card(cfg: Optional[Config] = None, db: Optional[Any] = Non
                         st.error(f"❌ {msg}")
 
         with c_save:
-            if st.button("💾 Save Settings", use_container_width=True, type="primary", key=f"save_btn_{provider_key}"):
+            if st.button("💾 Save Settings", width="stretch", type="primary", key=f"save_btn_{provider_key}"):
                 llm_cfg.provider = provider_key
                 llm_cfg.model_name = model_name
                 llm_cfg.api_key = api_key
                 if base_url:
                     llm_cfg.base_url = base_url
 
-                # Save to DB if available
+                # Save non-secret settings to DB; keep API key in .env and process env
                 if db is not None:
                     db.set_setting("llm.provider", provider_key)
                     db.set_setting("llm.model_name", model_name)
-                    if api_key:
-                        db.set_setting("llm.api_key", api_key)
-                    if base_url:
-                        db.set_setting("llm.base_url", base_url)
 
-                # Set environment variable as well
                 env_key_name = prov_info.get("key_env_var", "")
                 if env_key_name and api_key:
                     os.environ[env_key_name] = api_key
+                    try:
+                        from dotenv import set_key
+
+                        env_file = cfg.paths.root / ".env"
+                        env_file.touch(exist_ok=True)
+                        set_key(str(env_file), env_key_name, api_key, quote_mode="never")
+                    except Exception:
+                        pass
 
                 st.success(f"Settings saved! Using {selected_disp} ({model_name}) for video processing.")

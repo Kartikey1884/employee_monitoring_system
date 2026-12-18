@@ -50,3 +50,5 @@ Thumbs.db
 
 config.yaml
 outputs/
+*.yaml
+.env

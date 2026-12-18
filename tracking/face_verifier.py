@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -35,6 +36,7 @@ class FacePoseVerifier:
         self._profile_cascade: Optional[cv2.CascadeClassifier] = None
         self._alt_cascade: Optional[cv2.CascadeClassifier] = None
         self._yunet: Optional[Any] = None
+        self._yunet_lock = threading.Lock()
         self._init_yunet()
         self._init_cascades()
 
@@ -120,8 +122,9 @@ class FacePoseVerifier:
             try:
                 rh, rw = head_region.shape[:2]
                 if rh >= 24 and rw >= 24:
-                    self._yunet.setInputSize((rw, rh))
-                    _, yfaces = self._yunet.detect(head_region)
+                    with self._yunet_lock:
+                        self._yunet.setInputSize((rw, rh))
+                        _, yfaces = self._yunet.detect(head_region)
                     if yfaces is not None and len(yfaces) > 0:
                         best = max(yfaces, key=lambda f: float(f[14]) if len(f) > 14 else float(f[4]))
                         fx, fy, fw, fh = int(best[0]), int(best[1]), int(best[2]), int(best[3])

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import streamlit as st
 
@@ -10,6 +10,7 @@ from config import get_config
 from database.manager import DatabaseManager, get_db
 from engine.runner import LiveRunner, RunnerState
 from pipeline.orchestrator import AnalyticsOrchestrator
+from tracking.face_recognizer import EmployeeFaceRegistry
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -75,7 +76,9 @@ def start_source(
         db=get_database(),
         session_id=datetime.now().strftime("session_%Y%m%d_%H%M%S"),
     )
-    runner = LiveRunner(orch, source=source, realtime=realtime, record_path=record_path, loop=loop)
+    runner = LiveRunner(
+        orch, source=source, realtime=realtime, record_path=record_path, loop=loop
+    )
     runner.start()
     ss = st.session_state
     ss["orchestrator"] = orch
@@ -130,12 +133,72 @@ def get_latest_frame_result() -> Optional[Any]:
     return runner.get_latest() if runner is not None else None
 
 
-def designate_sales_agent(global_id: str, is_sales: bool = True, name: Optional[str] = None) -> None:
+def get_employee_registry() -> EmployeeFaceRegistry:
     orch = get_orchestrator(create=False)
-    if orch is not None:
-        orch.designate_sales_agent(global_id, is_sales=is_sales, name=name)
-    else:
-        # If orchestrator not in session state, fallback to gallery if reachable
-        db = get_database()
-        if db:
-            logger.debug("Database role update for %s", global_id)
+    gallery = getattr(orch.engine.manager, "gallery", None) if orch is not None else None
+    if gallery is not None and getattr(gallery, "employee_registry", None) is not None:
+        return gallery.employee_registry
+
+    ss = st.session_state
+    reg: Optional[EmployeeFaceRegistry] = ss.get("_employee_registry")
+    if reg is None:
+        reg = EmployeeFaceRegistry(config=get_config(), db=get_database())
+        ss["_employee_registry"] = reg
+    return reg
+
+
+def reload_employees_in_orchestrator() -> int:
+    orch = get_orchestrator(create=False)
+    if orch is not None and hasattr(orch, "reload_employees"):
+        return orch.reload_employees()
+    reg = st.session_state.get("_employee_registry")
+    if reg is not None:
+        return reg.reload()
+    return 0
+
+
+def reload_zones_in_orchestrator() -> None:
+    orch = get_orchestrator(create=False)
+    if orch is not None and hasattr(orch, "reload_zones"):
+        orch.reload_zones()
+
+
+def enroll_person_as_employee(
+    global_id: str,
+    employee_code: str,
+    name: str,
+    role: str = "staff",
+    department: Optional[str] = None,
+) -> Tuple[bool, str]:
+    import cv2
+
+    orch = get_orchestrator(create=False)
+    gallery = getattr(orch.engine.manager, "gallery", None) if orch is not None else None
+    if gallery is None:
+        return False, "No active person gallery available."
+
+    person = gallery.get_person(global_id)
+    if person is None:
+        return False, f"Person {global_id} not found."
+
+    registry = gallery.employee_registry
+    source_img = None
+    if person.thumbnail_path and Path(person.thumbnail_path).exists():
+        source_img = cv2.imread(person.thumbnail_path)
+
+    ok, msg = registry.enroll_from_embeddings(
+        employee_code=employee_code,
+        name=name,
+        embeddings=person.face_embeddings,
+        role=role,
+        department=department,
+        source_image=source_img,
+    )
+    if ok:
+        person.employee_code = employee_code.strip().upper()
+        person.display_name = name.strip()
+        person.role = role
+        if orch is not None:
+            orch.engine.manager.set_person_role(global_id, role=role, name=name.strip())
+            orch.reload_employees()
+    return ok, msg

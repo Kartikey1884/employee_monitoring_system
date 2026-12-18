@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import io
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -12,129 +12,205 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from analytics import aggregates
+from analytics.performance import PerformanceSummarizer
+from analytics.seat_monitor import format_duration_hms
 from config import Config, get_config
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 _C = get_config().dashboard
-_PRIMARY, _ACCENT, _SUCCESS = _C.primary_color, _C.accent_color, _C.success_color
+_PRIMARY, _ACCENT, _SUCCESS, _DANGER = (
+    _C.primary_color,
+    _C.accent_color,
+    _C.success_color,
+    _C.danger_color,
+)
 
 
 @dataclass
 class ReportSummary:
     generated_at: datetime
-    period_start: Optional[datetime]
-    period_end: Optional[datetime]
-    total_visitors: int
-    peak_occupancy: int
-    avg_stay_seconds: float
-    peak_hour: Optional[int]
-    max_queue_length: int
+    period_label: str
+    denominator_mode: str
+    total_seats: int
+    active_seats: int
+    avg_utilization_pct: float
+    avg_score: float
+    total_on_seat_hours: float
+    total_away_hours: float
+    seats_meeting_target: int
     total_alerts: int
-    scope: str
+    top_seat: str
 
     def as_rows(self) -> List[Tuple[str, str]]:
-        peak = f"{self.peak_hour:02d}:00" if self.peak_hour is not None else "—"
-        span = "—"
-        if self.period_start and self.period_end:
-            span = f"{self.period_start:%Y-%m-%d %H:%M} → {self.period_end:%Y-%m-%d %H:%M}"
         return [
-            ("Scope", self.scope),
-            ("Report period", span),
-            ("Total visitors", str(self.total_visitors)),
-            ("Peak occupancy", str(self.peak_occupancy)),
-            ("Average stay", f"{self.avg_stay_seconds:.0f} s"),
-            ("Peak hour", peak),
-            ("Max queue length", str(self.max_queue_length)),
-            ("Total alerts", str(self.total_alerts)),
+            ("Scope / Period", self.period_label),
+            ("Denominator mode", "Full shift target" if self.denominator_mode == "shift" else "Observed window"),
+            ("Monitored seats", f"{self.active_seats} active / {self.total_seats} configured"),
+            ("Average seat utilization", f"{self.avg_utilization_pct:.1f}%"),
+            ("Average performance score", f"{self.avg_score:.1f} / 100"),
+            ("Total on-seat time", f"{self.total_on_seat_hours:.2f} hrs"),
+            ("Total away time", f"{self.total_away_hours:.2f} hrs"),
+            ("Seats meeting target", f"{self.seats_meeting_target} / {self.total_seats}"),
+            ("Top performer / seat", self.top_seat),
+            ("Alerts logged", str(self.total_alerts)),
             ("Generated", f"{self.generated_at:%Y-%m-%d %H:%M:%S}"),
         ]
 
 
 class ReportGenerator:
+    """Builds multi-criteria Excel, PDF, and CSV seat-monitoring performance reports."""
+
     def __init__(
         self,
         db: Any,
         config: Optional[Config] = None,
-        session_id: Optional[str] = None,
+        run_session_id: Optional[str] = None,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        denominator_mode: Optional[str] = None,
     ) -> None:
         self.db = db
         self.config = config or get_config()
-        self.session_id = session_id
+        self.run_session_id = run_session_id
+        self.start_date = start_date
+        self.end_date = end_date
+        self.denominator_mode = (
+            denominator_mode or self.config.seat_monitoring.denominator_mode
+        )
+        self.summarizer = PerformanceSummarizer(self.config)
         self._data = self._gather()
 
-
     def _gather(self) -> Dict[str, Any]:
-        visits = self.db.get_visits(session_id=self.session_id)
-        snaps = self.db.get_snapshots(session_id=self.session_id)
+        if self.run_session_id:
+            perf = self.summarizer.summarize_run_session(
+                self.db,
+                self.run_session_id,
+                denominator_mode=self.denominator_mode,
+            )
+            intervals = self.db.get_seat_sessions(
+                run_session_id=self.run_session_id, limit=5000
+            )
+            hourly = []
+            daily_series = []
+        else:
+            today = datetime.now().date()
+            s_date = self.start_date or today
+            e_date = self.end_date or today
+            perf = self.summarizer.summarize_date_range(
+                self.db,
+                start_date=s_date,
+                end_date=e_date,
+                denominator_mode=self.denominator_mode,
+            )
+            intervals = self.db.get_seat_sessions(
+                since=datetime.combine(s_date, datetime.min.time()),
+                until=datetime.combine(e_date, datetime.max.time()),
+                limit=5000,
+            )
+            hourly = perf.get("hourly_matrix", [])
+            daily_series = perf.get("daily_series", [])
+
         alerts = self.db.get_alerts(limit=1000)
+        records = perf.get("records", [])
+        tk = perf.get("team_kpis", {})
 
-        visits_df = pd.DataFrame(
+        scorecard_df = pd.DataFrame(
             [
                 {
-                    "track_id": v.track_id,
-                    "role": v.role,
-                    "entry_time": v.entry_time,
-                    "exit_time": v.exit_time,
-                    "duration_seconds": v.duration_seconds,
+                    "Seat": r.seat_name,
+                    "Employee ID": r.employee_code or "—",
+                    "Employee Name": r.employee_name,
+                    "Department": r.department,
+                    "On-Seat Time": format_duration_hms(r.on_seat_seconds),
+                    "On-Seat (min)": round(r.on_seat_seconds / 60.0, 1),
+                    "Away Time": format_duration_hms(r.away_seconds),
+                    "Away (min)": round(r.away_seconds / 60.0, 1),
+                    "Utilization %": r.utilization_pct,
+                    "Breaks": r.break_count,
+                    "Longest Stretch (min)": round(r.longest_stretch_seconds / 60.0, 1),
+                    "Longest Away (min)": round(r.longest_away_seconds / 60.0, 1),
+                    "Late (min)": r.late_minutes,
+                    "Early Exit (min)": r.early_exit_minutes,
+                    "Consistency %": r.consistency_pct,
+                    "Score: Utilization": r.score_utilization,
+                    "Score: Breaks": r.score_break_compliance,
+                    "Score: Focus": r.score_focus_continuity,
+                    "Score: Adherence": (
+                        r.score_shift_adherence
+                        if r.score_shift_adherence is not None
+                        else "N/A"
+                    ),
+                    "Composite Score": r.composite_score,
+                    "Band": r.performance_band,
                 }
-                for v in visits
+                for r in records
             ]
         )
-        snaps_df = pd.DataFrame(
+
+        intervals_df = pd.DataFrame(
             [
                 {
-                    "timestamp": s.timestamp,
-                    "current_customers": s.current_customers,
-                    "current_staff": s.current_staff,
-                    "occupied_tables": s.occupied_tables,
-                    "queue_length": s.queue_length,
-                    "avg_wait_seconds": s.avg_wait_seconds,
-                    "fps": s.fps,
+                    "Run Session": iv.run_session_id,
+                    "Seat": iv.seat_name,
+                    "Employee ID": iv.employee_code or "—",
+                    "Employee Name": iv.employee_name,
+                    "State": iv.state,
+                    "Start Time": iv.start_time,
+                    "End Time": iv.end_time,
+                    "Duration (s)": round(float(iv.duration_seconds or 0.0), 1),
                 }
-                for s in snaps
+                for iv in intervals
             ]
         )
-        hourly = aggregates.hourly_visitors(self.db, role="customer")
-        daily = aggregates.daily_visitors(self.db, days=30, role="customer")
-        stay = aggregates.stay_duration_stats(self.db, role="customer")
 
-        customer_visits = [v for v in visits if v.role == "customer"]
-        durations = [v.duration_seconds for v in customer_visits if v.duration_seconds]
-        entries = [v.entry_time for v in visits if v.entry_time]
+        hourly_df = pd.DataFrame(hourly)
+        daily_df = pd.DataFrame(daily_series)
+        alerts_df = pd.DataFrame(
+            [
+                {
+                    "Type": a.alert_type,
+                    "Severity": a.severity,
+                    "Message": a.message,
+                    "Timestamp": a.timestamp,
+                }
+                for a in alerts
+            ]
+        )
+
         summary = ReportSummary(
             generated_at=datetime.now(),
-            period_start=min(entries) if entries else None,
-            period_end=max(entries) if entries else None,
-            total_visitors=len({v.track_id for v in customer_visits}),
-            peak_occupancy=max((s.current_customers for s in snaps), default=0),
-            avg_stay_seconds=(sum(durations) / len(durations)) if durations else 0.0,
-            peak_hour=aggregates.peak_hour(self.db, role="customer"),
-            max_queue_length=max((s.queue_length for s in snaps), default=0),
+            period_label=perf.get("period_label", "Report"),
+            denominator_mode=self.denominator_mode,
+            total_seats=int(tk.get("total_seats", 0)),
+            active_seats=int(tk.get("active_seats", 0)),
+            avg_utilization_pct=float(tk.get("avg_utilization_pct", 0.0)),
+            avg_score=float(tk.get("avg_score", 0.0)),
+            total_on_seat_hours=float(tk.get("total_on_seat_hours", 0.0)),
+            total_away_hours=float(tk.get("total_away_hours", 0.0)),
+            seats_meeting_target=int(tk.get("seats_meeting_target", 0)),
             total_alerts=len(alerts),
-            scope="Session" if self.session_id else "All history",
+            top_seat=str(tk.get("top_seat", "—")),
         )
+
         return {
-            "visits": visits_df,
-            "snapshots": snaps_df,
-            "hourly": hourly,
-            "daily": daily,
-            "stay": stay,
-            "alerts": alerts,
             "summary": summary,
+            "scorecard": scorecard_df,
+            "intervals": intervals_df,
+            "hourly": hourly_df,
+            "daily": daily_df,
+            "alerts": alerts_df,
+            "records": records,
         }
 
     @property
     def summary(self) -> ReportSummary:
         return self._data["summary"]
 
-
-    def build_csv(self, dataset: str = "visits") -> bytes:
+    def build_csv(self, dataset: str = "scorecard") -> bytes:
         df: pd.DataFrame = self._data.get(dataset, pd.DataFrame())
         return df.to_csv(index=False).encode("utf-8")
-
 
     def build_excel(self, path: Optional[Path] = None) -> bytes:
         from openpyxl.styles import Alignment, Font, PatternFill
@@ -142,28 +218,13 @@ class ReportGenerator:
 
         buffer = io.BytesIO()
         summary_df = pd.DataFrame(self.summary.as_rows(), columns=["Metric", "Value"])
-        hourly_df = pd.DataFrame(
-            {"hour": list(self._data["hourly"].keys()),
-             "visitors": list(self._data["hourly"].values())}
-        )
-        daily_df = pd.DataFrame(self._data["daily"], columns=["date", "visitors"])
-        stay = self._data["stay"]
-        stay_df = pd.DataFrame(
-            {"bucket": list(stay.histogram.keys()), "count": list(stay.histogram.values())}
-        ) if stay.histogram else pd.DataFrame({"bucket": [], "count": []})
-        alerts_df = pd.DataFrame(
-            [{"type": a.alert_type, "severity": a.severity, "message": a.message,
-              "timestamp": a.timestamp} for a in self._data["alerts"]]
-        )
-
         sheets = {
             "Summary": summary_df,
-            "Visits": self._data["visits"],
-            "Snapshots": self._data["snapshots"],
-            "Hourly": hourly_df,
-            "Daily": daily_df,
-            "Stay Distribution": stay_df,
-            "Alerts": alerts_df,
+            "Employee Scorecard": self._data["scorecard"],
+            "Hourly Matrix": self._data["hourly"],
+            "Daily History": self._data["daily"],
+            "Seat Intervals": self._data["intervals"],
+            "Alerts": self._data["alerts"],
         }
 
         with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
@@ -181,8 +242,10 @@ class ReportGenerator:
                     cell.font = header_font
                     cell.alignment = Alignment(horizontal="center")
                 for col_idx, col in enumerate(ws.columns, start=1):
-                    width = max((len(str(c.value)) for c in col if c.value is not None), default=10)
-                    ws.column_dimensions[get_column_letter(col_idx)].width = min(40, width + 3)
+                    width = max(
+                        (len(str(c.value)) for c in col if c.value is not None), default=10
+                    )
+                    ws.column_dimensions[get_column_letter(col_idx)].width = min(42, width + 3)
                 ws.freeze_panes = "A2"
 
         data = buffer.getvalue()
@@ -190,40 +253,59 @@ class ReportGenerator:
             Path(path).write_bytes(data)
         return data
 
-
     def _chart_png(self, kind: str) -> Optional[bytes]:
-        fig, ax = plt.subplots(figsize=(6.2, 2.6), dpi=130)
+        fig, ax = plt.subplots(figsize=(6.4, 2.7), dpi=130)
         fig.patch.set_facecolor("white")
         ok = True
-        if kind == "hourly":
-            data = self._data["hourly"]
-            if not any(data.values()):
-                ok = False
-            ax.bar([f"{h:02d}" for h in data], list(data.values()), color=_PRIMARY)
-            ax.set_title("Visitors by Hour")
-            ax.set_xlabel("Hour"); ax.set_ylabel("Visitors")
-            ax.tick_params(axis="x", labelsize=6, rotation=0)
-        elif kind == "occupancy":
-            df = self._data["snapshots"]
+
+        if kind == "seat_split":
+            df = self._data["scorecard"]
             if df.empty:
                 ok = False
             else:
-                ax.plot(df["timestamp"], df["current_customers"], color=_ACCENT, linewidth=2)
-                ax.fill_between(df["timestamp"], df["current_customers"], color=_ACCENT, alpha=0.15)
-            ax.set_title("Occupancy Trend"); ax.set_ylabel("Customers")
-            ax.tick_params(axis="x", labelsize=6, rotation=30)
-        elif kind == "stay":
-            stay = self._data["stay"]
-            if not stay.histogram or stay.count == 0:
+                top = df.head(15)
+                labels = [str(x)[:16] for x in top["Employee Name"]]
+                ax.bar(labels, top["On-Seat (min)"], label="On-Seat (min)", color=_SUCCESS)
+                ax.bar(
+                    labels,
+                    top["Away (min)"],
+                    bottom=top["On-Seat (min)"],
+                    label="Away (min)",
+                    color=_DANGER,
+                )
+                ax.set_title("On-Seat vs Away Time by Employee / Seat")
+                ax.set_ylabel("Minutes")
+                ax.legend(fontsize=7)
+                ax.tick_params(axis="x", labelsize=6, rotation=25)
+        elif kind == "scores":
+            df = self._data["scorecard"]
+            if df.empty:
                 ok = False
             else:
-                ax.bar(list(stay.histogram.keys()), list(stay.histogram.values()), color=_SUCCESS)
-            ax.set_title("Stay Duration Distribution")
-            ax.set_xlabel("Duration"); ax.set_ylabel("Visits")
-            ax.tick_params(axis="x", labelsize=7)
+                top = df.head(15)
+                labels = [str(x)[:16] for x in top["Employee Name"]]
+                ax.bar(labels, top["Composite Score"], color=_PRIMARY)
+                ax.axhline(85, color=_SUCCESS, linestyle="--", linewidth=1, label="Target (85)")
+                ax.set_ylim(0, 105)
+                ax.set_title("Composite Performance Score Ranking")
+                ax.set_ylabel("Score (0-100)")
+                ax.legend(fontsize=7)
+                ax.tick_params(axis="x", labelsize=6, rotation=25)
+        elif kind == "hourly":
+            df = self._data["hourly"]
+            if df.empty:
+                ok = False
+            else:
+                grp = df.groupby("hour_label", as_index=False)["on_seat_minutes"].mean()
+                ax.plot(grp["hour_label"], grp["on_seat_minutes"], color=_ACCENT, linewidth=2, marker="o")
+                ax.set_title("Average On-Seat Minutes by Hour")
+                ax.set_ylabel("Minutes / Seat")
+                ax.tick_params(axis="x", labelsize=6, rotation=30)
+        else:
+            ok = False
+
         ax.grid(True, alpha=0.2)
         fig.tight_layout()
-
         if not ok:
             plt.close(fig)
             return None
@@ -240,47 +322,88 @@ class ReportGenerator:
         pdf.add_page()
 
         primary = _hex_rgb(_PRIMARY)
-
         pdf.set_fill_color(*primary)
         pdf.rect(0, 0, 210, 24, style="F")
         pdf.set_xy(10, 7)
         pdf.set_text_color(255, 255, 255)
-        pdf.set_font("Helvetica", "B", 18)
-        pdf.cell(0, 10, _pdf_safe("CafeAnalytics — Analytics Report"), ln=1)
+        pdf.set_font("Helvetica", "B", 16)
+        pdf.cell(0, 10, _pdf_safe("Employee Seat Monitor - Performance Report"), ln=1)
         pdf.set_text_color(30, 30, 30)
         pdf.ln(10)
 
-        pdf.set_font("Helvetica", "B", 13)
-        pdf.cell(0, 8, "Summary", ln=1)
-        pdf.set_font("Helvetica", "", 11)
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.cell(0, 8, "Executive Summary", ln=1)
+        pdf.set_font("Helvetica", "", 10)
         for label, value in self.summary.as_rows():
             pdf.set_fill_color(240, 241, 245)
-            pdf.cell(70, 8, _pdf_safe(f"  {label}"), border=0, fill=True)
-            pdf.cell(0, 8, _pdf_safe(f"  {value}"), border=0, ln=1)
+            pdf.cell(68, 7, _pdf_safe(f"  {label}"), border=0, fill=True)
+            pdf.cell(0, 7, _pdf_safe(f"  {value}"), border=0, ln=1)
         pdf.ln(4)
 
-        for kind, title in (("hourly", "Visitors by Hour"),
-                            ("occupancy", "Occupancy Trend"),
-                            ("stay", "Stay Duration Distribution")):
+        df = self._data["scorecard"]
+        if not df.empty:
+            pdf.set_font("Helvetica", "B", 12)
+            pdf.cell(0, 8, "Employee Seat Scorecard", ln=1)
+            pdf.set_font("Helvetica", "B", 8)
+            cols = [
+                ("Employee / Seat", 44),
+                ("Seat", 24),
+                ("On-Seat", 24),
+                ("Away", 22),
+                ("Util %", 18),
+                ("Breaks", 16),
+                ("Score", 18),
+                ("Band", 24),
+            ]
+            pdf.set_fill_color(230, 233, 245)
+            for title, w in cols:
+                pdf.cell(w, 7, _pdf_safe(title), border=1, fill=True)
+            pdf.ln()
+
+            pdf.set_font("Helvetica", "", 8)
+            for _, row in df.head(25).iterrows():
+                vals = [
+                    str(row["Employee Name"])[:22],
+                    str(row["Seat"])[:12],
+                    str(row["On-Seat Time"]),
+                    str(row["Away Time"]),
+                    f"{row['Utilization %']:.1f}%",
+                    str(row["Breaks"]),
+                    f"{row['Composite Score']:.1f}",
+                    str(row["Band"]),
+                ]
+                for (_, w), v in zip(cols, vals):
+                    pdf.cell(w, 6, _pdf_safe(v), border=1)
+                pdf.ln()
+            pdf.ln(4)
+
+        for kind, title in (
+            ("seat_split", "On-Seat vs Away Time"),
+            ("scores", "Composite Performance Scores"),
+            ("hourly", "Hourly Seat Occupancy"),
+        ):
             png = self._chart_png(kind)
             if png is None:
                 continue
-            pdf.set_font("Helvetica", "B", 12)
-            pdf.cell(0, 8, _pdf_safe(title), ln=1)
-            pdf.image(io.BytesIO(png), w=180)
+            pdf.set_font("Helvetica", "B", 11)
+            pdf.cell(0, 7, _pdf_safe(title), ln=1)
+            pdf.image(io.BytesIO(png), w=182)
             pdf.ln(3)
 
         pdf.set_y(-12)
         pdf.set_font("Helvetica", "I", 8)
         pdf.set_text_color(150, 150, 150)
-        pdf.cell(0, 6, _pdf_safe(f"Generated by CafeAnalytics · {datetime.now():%Y-%m-%d %H:%M}"),
-                 align="C")
+        pdf.cell(
+            0,
+            6,
+            _pdf_safe(f"Generated by Employee Seat Monitor · {datetime.now():%Y-%m-%d %H:%M}"),
+            align="C",
+        )
 
         data = bytes(pdf.output())
         if path is not None:
             Path(path).write_bytes(data)
         return data
-
 
     def generate(self, fmt: str = "pdf", title: Optional[str] = None) -> Path:
         fmt = fmt.lower()
@@ -289,24 +412,22 @@ class ReportGenerator:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         if fmt == "excel":
-            path = out_dir / f"report_{stamp}.xlsx"
+            path = out_dir / f"seat_performance_{stamp}.xlsx"
             self.build_excel(path)
         elif fmt == "pdf":
-            path = out_dir / f"report_{stamp}.pdf"
+            path = out_dir / f"seat_performance_{stamp}.pdf"
             self.build_pdf(path)
         elif fmt == "csv":
-            path = out_dir / f"visits_{stamp}.csv"
-            path.write_bytes(self.build_csv("visits"))
+            path = out_dir / f"seat_scorecard_{stamp}.csv"
+            path.write_bytes(self.build_csv("scorecard"))
         else:
             raise ValueError(f"Unsupported report format: {fmt}")
 
         if self.db is not None and hasattr(self.db, "add_report"):
             self.db.add_report(
-                title or f"Analytics Report ({self.summary.scope})",
+                title or f"Seat Performance Report ({self.summary.period_label})",
                 fmt,
                 str(path),
-                period_start=self.summary.period_start,
-                period_end=self.summary.period_end,
             )
         logger.info("Generated %s report: %s", fmt, path)
         return path
@@ -323,7 +444,10 @@ _UNICODE_MAP = {
     "→": "->",
     "·": "-",
     "…": "...",
-    "‘": "'", "’": "'", "“": '"', "”": '"',
+    "‘": "'",
+    "’": "'",
+    "“": '"',
+    "”": '"',
 }
 
 

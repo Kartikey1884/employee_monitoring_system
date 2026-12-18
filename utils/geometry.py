@@ -155,3 +155,81 @@ def clamp_point(point: Point, width: int, height: int) -> Point:
 
 def normalize_polygon(polygon: Iterable[Sequence[float]]) -> list[Point]:
     return [(float(p[0]), float(p[1])) for p in polygon]
+
+
+def _clip_polygon_edge(
+    pts: list[Point], is_inside, intersect
+) -> list[Point]:
+    if not pts:
+        return []
+    output: list[Point] = []
+    prev = pts[-1]
+    prev_in = is_inside(prev)
+    for curr in pts:
+        curr_in = is_inside(curr)
+        if curr_in:
+            if not prev_in:
+                output.append(intersect(prev, curr))
+            output.append(curr)
+        elif prev_in:
+            output.append(intersect(prev, curr))
+        prev = curr
+        prev_in = curr_in
+    return output
+
+
+def clip_polygon_to_bbox(polygon: Polygon, box: BBox) -> list[Point]:
+    """Clip an arbitrary simple polygon against an axis-aligned bounding box."""
+    verts = [(float(x), float(y)) for x, y in polygon]
+    if len(verts) < 3:
+        return []
+    x1, y1, x2, y2 = (float(v) for v in box)
+    if x2 <= x1 or y2 <= y1:
+        return []
+
+    def _lerp_x(a: Point, b: Point, edge_x: float) -> Point:
+        dx = b[0] - a[0]
+        t = (edge_x - a[0]) / dx if abs(dx) > 1e-9 else 0.0
+        return (edge_x, a[1] + t * (b[1] - a[1]))
+
+    def _lerp_y(a: Point, b: Point, edge_y: float) -> Point:
+        dy = b[1] - a[1]
+        t = (edge_y - a[1]) / dy if abs(dy) > 1e-9 else 0.0
+        return (a[0] + t * (b[0] - a[0]), edge_y)
+
+    pts = verts
+    pts = _clip_polygon_edge(pts, lambda p: p[0] >= x1, lambda a, b: _lerp_x(a, b, x1))
+    pts = _clip_polygon_edge(pts, lambda p: p[0] <= x2, lambda a, b: _lerp_x(a, b, x2))
+    pts = _clip_polygon_edge(pts, lambda p: p[1] >= y1, lambda a, b: _lerp_y(a, b, y1))
+    pts = _clip_polygon_edge(pts, lambda p: p[1] <= y2, lambda a, b: _lerp_y(a, b, y2))
+    return pts
+
+
+def bbox_polygon_overlap_ratio(box: BBox, polygon: Polygon) -> float:
+    """Return fraction of bbox area overlapping the polygon (0.0 to 1.0)."""
+    area = bbox_area(box)
+    if area <= 0.0:
+        return 0.0
+    clipped = clip_polygon_to_bbox(polygon, box)
+    if len(clipped) < 3:
+        return 0.0
+    return float(min(1.0, polygon_area(clipped) / area))
+
+
+def box_matches_polygon(
+    box: BBox,
+    polygon: Polygon,
+    mode: str = "center_or_iou",
+    min_overlap: float = 0.20,
+) -> Tuple[bool, float]:
+    """Check whether a person bounding box occupies a seat polygon."""
+    center = bbox_center(box)
+    center_in = point_in_polygon(center, polygon)
+    overlap = bbox_polygon_overlap_ratio(box, polygon)
+    score = max(1.0 if center_in else 0.0, overlap)
+    mode_norm = (mode or "center_or_iou").lower()
+    if mode_norm == "center":
+        return center_in, (1.0 if center_in else 0.0)
+    if mode_norm in ("iou", "overlap"):
+        return overlap >= min_overlap, overlap
+    return (center_in or overlap >= min_overlap), score

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from utils.timeutils import utcnow
-from typing import Optional
+from typing import Any, List, Optional
 
 import numpy as np
 
@@ -48,11 +48,13 @@ class DetectionEngine:
         manager: Optional[TrackManager] = None,
         annotator: Optional[DetectionAnnotator] = None,
         fps_window: int = 30,
+        db: Optional[Any] = None,
     ) -> None:
         self.config = config or get_config()
+        self.db = db
         self.detector = detector or YOLODetector(self.config)
         self.tracker = tracker or MultiObjectTracker(self.config)
-        self.manager = manager or TrackManager(self.config)
+        self.manager = manager or TrackManager(self.config, db=db)
         self.annotator = annotator or DetectionAnnotator(self.config, color_by="track")
         self._fps = FPSMeter(window=fps_window)
         self._last_tracked: Detections = Detections.empty(self.detector.class_names)
@@ -143,20 +145,10 @@ class DetectionEngine:
     ) -> None:
         primary = img_utils.hex_to_bgr(self.config.dashboard.primary_color)
         accent = img_utils.hex_to_bgr(self.config.dashboard.accent_color)
-        success = img_utils.hex_to_bgr(self.config.dashboard.success_color)
 
         img_utils.draw_label(frame, f"FPS: {fps:4.1f}", (8, 22), primary)
-
-        gallery = getattr(self.manager, "gallery", None)
-        if gallery is not None:
-            active_v = gallery.active_visitors_count()
-            uniq_v = gallery.total_unique_visitors_count()
-            active_s = gallery.active_sales_count()
-            img_utils.draw_label(frame, f"Visitors: {active_v} (Unique: {uniq_v})", (8, 50), accent)
-            if active_s > 0:
-                img_utils.draw_label(frame, f"Sales Agents: {active_s}", (8, 78), success)
-        else:
-            img_utils.draw_label(frame, f"Persons: {detections.count_class(0)}", (8, 50), accent)
+        person_n = len(track_result.active_tracks) if track_result is not None else detections.count_class(0)
+        img_utils.draw_label(frame, f"Detected Persons: {person_n}", (8, 50), accent)
 
 
     def reset(self) -> None:

@@ -6,8 +6,6 @@ from pathlib import Path
 from typing import List, Optional
 
 import numpy as np
-# pyrefly: ignore [missing-import]
-from ultralytics import YOLO
 from config import Config, get_config
 from detection.detections import Detections
 from utils.logger import get_logger
@@ -147,8 +145,8 @@ class YOLODetector:
             device=self.device,
             verbose=False,
         )
-        if self.det_cfg.half_precision or ("cuda" in str(self.device).lower() and self.device != "cpu"):
-            common["half"] = True
+        if self.det_cfg.quantize_precision or ("cuda" in str(self.device).lower() and self.device != "cpu"):
+            common["quantize"] = True
         if use_tracker:
             tracker_cfg = f"{self.config.tracking.tracker}.yaml"
             return self._model.track(frame, persist=persist, tracker=tracker_cfg, **common)
@@ -252,31 +250,15 @@ class YOLODetector:
             if not xyxy_list:
                 return Detections.empty(class_names=self._class_names)
 
-            xyxy_arr = np.array(xyxy_list, dtype=np.float32)
-            conf_arr = np.array(conf_list, dtype=np.float32)
-            cls_arr = np.array(cls_list, dtype=np.int32)
-
-            w = xyxy_arr[:, 2] - xyxy_arr[:, 0]
-            h = xyxy_arr[:, 3] - xyxy_arr[:, 1]
-            aspect_ratio = h / np.maximum(w, 1.0)
-            area = w * h
-
-            human_mask = (
-                (cls_arr == 0)
-                & (aspect_ratio >= 1.05)
-                & (aspect_ratio <= 4.2)
-                & (h >= 50)
-                & (area >= 1500)
-            )
-            if not np.any(human_mask):
-                return Detections.empty(class_names=self._class_names)
-
-            return Detections(
-                xyxy=xyxy_arr[human_mask],
-                confidence=conf_arr[human_mask],
-                class_id=cls_arr[human_mask],
-                tracker_id=None,
+            return Detections.filter_human_boxes(
+                np.array(xyxy_list, dtype=np.float32),
+                np.array(conf_list, dtype=np.float32),
+                np.array(cls_list, dtype=np.int32),
                 class_names=self._class_names,
+                min_aspect_ratio=float(getattr(self.det_cfg, "min_aspect_ratio", 0.45)),
+                max_aspect_ratio=float(getattr(self.det_cfg, "max_aspect_ratio", 4.2)),
+                min_height_px=int(getattr(self.det_cfg, "min_height_px", 24)),
+                min_area_px=int(getattr(self.det_cfg, "min_area_px", 500)),
             )
         except Exception as exc:
             if self._remote_failed_count < 3:
@@ -294,7 +276,14 @@ class YOLODetector:
             self.load()
         results = self._run_inference(frame, persist=False, use_tracker=False)
         result = results[0]
-        return Detections.from_ultralytics(result, class_names=self._class_names)
+        return Detections.from_ultralytics(
+            result,
+            class_names=self._class_names,
+            min_aspect_ratio=float(getattr(self.det_cfg, "min_aspect_ratio", 0.45)),
+            max_aspect_ratio=float(getattr(self.det_cfg, "max_aspect_ratio", 4.2)),
+            min_height_px=int(getattr(self.det_cfg, "min_height_px", 24)),
+            min_area_px=int(getattr(self.det_cfg, "min_area_px", 500)),
+        )
 
     def predict_tracked(self, frame: np.ndarray, persist: bool = True) -> Detections:
         if self.remote_endpoint:
@@ -306,7 +295,14 @@ class YOLODetector:
             self.load()
         results = self._run_inference(frame, persist=persist, use_tracker=True)
         result = results[0]
-        return Detections.from_ultralytics(result, class_names=self._class_names)
+        return Detections.from_ultralytics(
+            result,
+            class_names=self._class_names,
+            min_aspect_ratio=float(getattr(self.det_cfg, "min_aspect_ratio", 0.45)),
+            max_aspect_ratio=float(getattr(self.det_cfg, "max_aspect_ratio", 4.2)),
+            min_height_px=int(getattr(self.det_cfg, "min_height_px", 24)),
+            min_area_px=int(getattr(self.det_cfg, "min_area_px", 500)),
+        )
 
 
     def warmup(self, image_size: Optional[int] = None) -> float:

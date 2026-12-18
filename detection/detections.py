@@ -88,8 +88,66 @@ class Detections:
         )
 
     @classmethod
+    def filter_human_boxes(
+        cls,
+        xyxy: np.ndarray,
+        confidence: np.ndarray,
+        class_id: np.ndarray,
+        tracker_id: Optional[np.ndarray] = None,
+        class_names: Optional[Dict[int, str]] = None,
+        *,
+        min_aspect_ratio: float = 0.45,
+        max_aspect_ratio: float = 4.2,
+        min_height_px: int = 24,
+        min_area_px: int = 500,
+    ) -> "Detections":
+        """Filter raw boxes to human detections, allowing seated desk postures."""
+        names = class_names or {}
+        if len(xyxy) == 0:
+            return cls.empty(names)
+
+        xyxy_arr = np.asarray(xyxy, dtype=np.float32).reshape(-1, 4)
+        conf_arr = np.asarray(confidence, dtype=np.float32).reshape(-1)
+        cls_arr = np.asarray(class_id, dtype=np.int32).reshape(-1)
+
+        w = xyxy_arr[:, 2] - xyxy_arr[:, 0]
+        h = xyxy_arr[:, 3] - xyxy_arr[:, 1]
+        aspect_ratio = h / np.maximum(w, 1.0)
+        area = w * h
+
+        human_mask = (
+            (cls_arr == 0)
+            & (aspect_ratio >= float(min_aspect_ratio))
+            & (aspect_ratio <= float(max_aspect_ratio))
+            & (h >= float(min_height_px))
+            & (area >= float(min_area_px))
+        )
+        if not np.any(human_mask):
+            return cls.empty(names)
+
+        tid_arr = (
+            np.asarray(tracker_id, dtype=np.int32).reshape(-1)[human_mask]
+            if tracker_id is not None
+            else None
+        )
+        return cls(
+            xyxy=xyxy_arr[human_mask],
+            confidence=conf_arr[human_mask],
+            class_id=cls_arr[human_mask],
+            tracker_id=tid_arr,
+            class_names=names,
+        )
+
+    @classmethod
     def from_ultralytics(
-        cls, result: Any, class_names: Optional[Dict[int, str]] = None
+        cls,
+        result: Any,
+        class_names: Optional[Dict[int, str]] = None,
+        *,
+        min_aspect_ratio: float = 0.45,
+        max_aspect_ratio: float = 4.2,
+        min_height_px: int = 24,
+        min_area_px: int = 500,
     ) -> "Detections":
         boxes = getattr(result, "boxes", None)
         names = class_names or getattr(result, "names", {}) or {}
@@ -102,40 +160,16 @@ class Detections:
         if getattr(boxes, "id", None) is not None:
             tracker_id = boxes.id.cpu().numpy().astype(np.int32)
 
-        # STRICT HUMAN-ONLY FILTERING:
-        # 1. Enforce class 0 (Person only - reject animals, birds, vehicles, furniture)
-        # 2. Enforce human anatomical geometry:
-        #    - Standing/walking humans in CCTV have vertical aspect ratio (Height >= 1.10 * Width).
-        #    - Discards horizontal bounding boxes (quadrupeds/dogs/cats/birds on ground where W >= H)
-        #    - Minimum height and area to eliminate small birds/insects/distant motion noise.
-        w = xyxy[:, 2] - xyxy[:, 0]
-        h = xyxy[:, 3] - xyxy[:, 1]
-        aspect_ratio = h / np.maximum(w, 1.0)
-        area = w * h
-
-        human_mask = (
-            (cls_id == 0)
-            & (aspect_ratio >= 1.05)
-            & (aspect_ratio <= 4.2)
-            & (h >= 50)
-            & (area >= 1500)
-        )
-
-        if not np.any(human_mask):
-            return cls.empty(names)
-
-        xyxy = xyxy[human_mask]
-        conf = conf[human_mask]
-        cls_id = cls_id[human_mask]
-        if tracker_id is not None:
-            tracker_id = tracker_id[human_mask]
-
-        return cls(
-            xyxy=xyxy,
-            confidence=conf,
-            class_id=cls_id,
+        return cls.filter_human_boxes(
+            xyxy,
+            conf,
+            cls_id,
             tracker_id=tracker_id,
             class_names=names,
+            min_aspect_ratio=min_aspect_ratio,
+            max_aspect_ratio=max_aspect_ratio,
+            min_height_px=min_height_px,
+            min_area_px=min_area_px,
         )
 
 

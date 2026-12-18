@@ -165,3 +165,69 @@ def occupancy_series(
 ) -> List[Tuple[datetime, int]]:
     snaps = db.get_snapshots(session_id=session_id, since=since)
     return [(s.timestamp, s.current_customers) for s in snaps]
+
+
+def hourly_seat_minutes(
+    db: Any, day: Optional[date] = None, seat_name: Optional[str] = None
+) -> Dict[int, float]:
+    target_day = day or utcnow().date()
+    rows = db.get_seat_hourly_summaries(summary_date=target_day, seat_name=seat_name)
+    totals: Dict[int, float] = {h: 0.0 for h in range(24)}
+    for r in rows:
+        totals[int(r.hour)] += float(r.on_seat_seconds or 0.0) / 60.0
+    return {h: round(v, 1) for h, v in totals.items()}
+
+
+def daily_seat_utilization(
+    db: Any, days: int = 30, seat_name: Optional[str] = None
+) -> List[Tuple[date, float]]:
+    today = utcnow().date()
+    start = today - timedelta(days=days - 1)
+    rows = db.get_seat_daily_summaries(
+        since_date=start, until_date=today, seat_name=seat_name, limit=5000
+    )
+    by_day: Dict[date, List[float]] = defaultdict(list)
+    for r in rows:
+        by_day[r.summary_date].append(float(r.utilization_pct or 0.0))
+
+    series: List[Tuple[date, float]] = []
+    for i in range(days):
+        d = start + timedelta(days=i)
+        vals = by_day.get(d, [])
+        series.append((d, round(sum(vals) / len(vals), 1) if vals else 0.0))
+    return series
+
+
+def weekly_seat_utilization(
+    db: Any, weeks: int = 12, seat_name: Optional[str] = None
+) -> List[Tuple[str, float]]:
+    today = utcnow().date()
+    start = today - timedelta(days=weeks * 7)
+    rows = db.get_seat_daily_summaries(
+        since_date=start, until_date=today, seat_name=seat_name, limit=5000
+    )
+    per_week: Dict[str, List[float]] = defaultdict(list)
+    for r in rows:
+        iso = r.summary_date.isocalendar()
+        key = f"{iso[0]}-W{iso[1]:02d}"
+        per_week[key].append(float(r.utilization_pct or 0.0))
+    return sorted(
+        (k, round(sum(v) / len(v), 1)) for k, v in per_week.items() if v
+    )
+
+
+def monthly_seat_utilization(
+    db: Any, months: int = 12, seat_name: Optional[str] = None
+) -> List[Tuple[str, float]]:
+    today = utcnow().date()
+    start = today - timedelta(days=months * 31)
+    rows = db.get_seat_daily_summaries(
+        since_date=start, until_date=today, seat_name=seat_name, limit=5000
+    )
+    per_month: Dict[str, List[float]] = defaultdict(list)
+    for r in rows:
+        key = r.summary_date.strftime("%Y-%m")
+        per_month[key].append(float(r.utilization_pct or 0.0))
+    return sorted(
+        (k, round(sum(v) / len(v), 1)) for k, v in per_month.items() if v
+    )

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, List, Optional, Any
+from typing import Any, Dict, List, Optional, Tuple
 
 from config import Config, get_config
 from detection.detections import Detections
@@ -30,6 +30,9 @@ class TrackState:
     role: str = "visitor"
     global_id: Optional[str] = None
     global_person: Optional[GlobalPerson] = None
+    employee_code: Optional[str] = None
+    face_confidence: float = 0.0
+    face_box: Optional[Tuple[int, int, int, int]] = None
     max_trajectory: int = 1024
 
     def update(self, box: BBox, anchor: Point, timestamp: datetime, frame_index: int) -> None:
@@ -45,6 +48,9 @@ class TrackState:
         if self.global_person is not None:
             self.global_person.update_dwell(timestamp)
             self.role = self.global_person.role
+            self.employee_code = self.global_person.employee_code
+            self.face_confidence = self.global_person.face_confidence
+            self.face_box = self.global_person.face_box_last
 
     def mark_missed(self) -> None:
         self.misses += 1
@@ -67,12 +73,12 @@ class TrackState:
     @property
     def display_label(self) -> str:
         if self.global_person is not None:
-            role = self.global_person.role or self.role
-            role_tag = "👔 Sales Agent" if role == "sales_person" else "🧑 Visitor"
             dwell_str = self._format_seconds(self.duration_seconds)
-            name_str = f" ({self.global_person.display_name})" if (self.global_person.display_name and not self.global_person.display_name.startswith("Visitor #")) else ""
-            return f"[{role_tag} {self.global_person.global_id}{name_str} | {dwell_str}]"
-        return f"[Tracking #{self.track_id}]"
+            if self.global_person.employee_code:
+                conf_str = f" {int(self.global_person.face_confidence * 100)}%" if self.global_person.face_confidence > 0 else ""
+                return f"[{self.global_person.employee_code} {self.global_person.display_name}{conf_str} | {dwell_str}]"
+            return f"[#{self.track_id} | {dwell_str}]"
+        return f"[#{self.track_id}]"
 
     def _format_seconds(self, s: float) -> str:
         sec = int(s)
@@ -83,6 +89,8 @@ class TrackState:
         return {
             "track_id": self.track_id,
             "global_id": self.global_id,
+            "employee_code": self.employee_code,
+            "face_confidence": round(self.face_confidence, 3),
             "class_id": self.class_id,
             "role": self.role,
             "is_confirmed": self.is_confirmed,
@@ -118,11 +126,12 @@ class TrackManager:
         config: Optional[Config] = None,
         max_trajectory: int = 1024,
         gallery: Optional[PersonGallery] = None,
+        db: Optional[Any] = None,
     ) -> None:
         self.config = config or get_config()
         self.lost_buffer = self.config.tracking.lost_track_buffer
         self.max_trajectory = max_trajectory
-        self.gallery = gallery or PersonGallery(self.config)
+        self.gallery = gallery or PersonGallery(self.config, db=db)
         self._states: Dict[int, TrackState] = {}
 
     def update(
@@ -177,6 +186,9 @@ class TrackManager:
                         state.global_person = gp
                         state.global_id = gp.global_id if gp else None
                         state.role = gp.role if gp else "visitor"
+                        state.employee_code = gp.employee_code if gp else None
+                        state.face_confidence = gp.face_confidence if gp else 0.0
+                        state.face_box = gp.face_box_last if gp else None
                         if gp and (gp.role == "non_human" or not gp.is_active):
                             state.active = False
                             state.role = "non_human"
@@ -184,9 +196,16 @@ class TrackManager:
                         else:
                             logger.info("Confirmed Track %d as %s (%s).", tid, state.global_id, state.role)
                     elif state.global_person is not None:
-                        gp = self.gallery.update_active_person_appearance(frame, det.box, tid, ts)
-                        if gp is not None and gp.role != state.role:
+                        gp = self.gallery.update_active_person_appearance(
+                            frame, det.box, tid, ts, active_frame_track_ids=current_ids
+                        )
+                        if gp is not None:
+                            state.global_person = gp
+                            state.global_id = gp.global_id
                             state.role = gp.role
+                            state.employee_code = gp.employee_code
+                            state.face_confidence = gp.face_confidence
+                            state.face_box = gp.face_box_last
 
         exited: List[TrackState] = []
         for tid, state in self._states.items():

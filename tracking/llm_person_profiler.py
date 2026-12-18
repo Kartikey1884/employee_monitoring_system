@@ -930,9 +930,9 @@ class LLMPersonProfiler:
 
         # 2. Geometric Human Posture Check:
         # Standing humans: aspect ratio ~1.5 - 3.8
-        # Seated/crouched humans: aspect ratio ~0.90 - 1.6
-        # Reject extreme horizontal artifacts (< 0.90), extreme needle artifacts (> 4.5), or tiny blobs (< 40px)
-        is_bad_geometry = (aspect_ratio < 0.88) or (aspect_ratio > 4.5) or (h < 40) or (h * w < 1000)
+        # Seated/desk-occluded humans: aspect ratio ~0.45 - 1.6
+        # Reject extreme horizontal artifacts (< 0.45), extreme needle artifacts (> 4.5), or tiny blobs (< 24px)
+        is_bad_geometry = (aspect_ratio < 0.45) or (aspect_ratio > 4.5) or (h < 24) or (h * w < 500)
 
         if is_bad_geometry:
             is_human = False

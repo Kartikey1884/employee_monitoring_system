@@ -6,6 +6,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover
+    load_dotenv = None
 
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parent
@@ -26,6 +30,7 @@ class Paths:
     uploads: Path = PROJECT_ROOT / "videos" / "uploads"
     assets: Path = PROJECT_ROOT / "assets"
     thumbnails: Path = PROJECT_ROOT / "outputs" / "thumbnails"
+    employees: Path = PROJECT_ROOT / "outputs" / "employees"
     database_file: Path = PROJECT_ROOT / "database" / "cafe_analytics.db"
 
     def ensure(self) -> None:
@@ -45,7 +50,11 @@ class DetectionConfig:
     iou: float = 0.5
     image_size: int = 640
     max_detections: int = 300
-    half_precision: bool = False
+    quantize_precision: bool = False
+    min_aspect_ratio: float = 0.45
+    max_aspect_ratio: float = 4.2
+    min_height_px: int = 24
+    min_area_px: int = 500
 
     target_classes: List[int] = field(default_factory=lambda: [0])
     class_names: Dict[int, str] = field(
@@ -78,6 +87,22 @@ class ReIDConfig:
 
 
 @dataclass
+class FaceRecognitionConfig:
+    enabled: bool = True
+    detector_model: str = "face_detection_yunet.onnx"
+    recognizer_model: str = "face_recognition_sface_2021dec.onnx"
+    detection_score_threshold: float = 0.50
+    cosine_threshold: float = 0.38
+    employee_cosine_threshold: float = 0.40
+    min_face_size: int = 24
+    max_embeddings_per_person: int = 8
+    auto_classify_employee: bool = True
+    reid_face_weight: float = 0.55
+    process_interval_frames: int = 5
+    auto_download_model: bool = True
+
+
+@dataclass
 class LLMConfig:
     enabled: bool = True
     provider: str = "groq"  # "groq", "gemini", "openai", "claude", "ollama", "local"
@@ -96,6 +121,27 @@ class FlatVisitConfig:
     session_inactivity_timeout_seconds: float = 45.0
     min_visit_seconds: float = 3.0
     auto_detect_sessions: bool = True
+
+
+@dataclass
+class SeatMonitoringConfig:
+    entry_debounce_seconds: float = 3.0
+    grace_timeout_seconds: float = 12.0
+    overlap_mode: str = "center_or_iou"  # "center", "center_or_iou", "iou"
+    min_bbox_overlap: float = 0.20
+    prolonged_absence_alert_seconds: float = 900.0
+    late_arrival_grace_minutes: float = 10.0
+    default_shift_start: str = "09:30"
+    default_shift_end: str = "18:30"
+    unpaid_break_minutes: float = 60.0
+    target_utilization_pct: float = 85.0
+    allowed_break_minutes: float = 45.0
+    focus_block_minutes: float = 30.0
+    weight_utilization: float = 0.50
+    weight_break_compliance: float = 0.25
+    weight_focus_continuity: float = 0.15
+    weight_shift_adherence: float = 0.10
+    denominator_mode: str = "observed"  # "observed" or "shift"
 
 
 @dataclass
@@ -134,8 +180,8 @@ class AnalyticsConfig:
 
 @dataclass
 class DashboardConfig:
-    title: str = "Flat & Sales Visit Analytics"
-    icon: str = "🏢"
+    title: str = "Employee Seat Monitor"
+    icon: str = "🪑"
     layout: str = "wide"
     theme: str = "dark"
     primary_color: str = "#6C5CE7"
@@ -178,8 +224,10 @@ class Config:
     detection: DetectionConfig = field(default_factory=DetectionConfig)
     tracking: TrackingConfig = field(default_factory=TrackingConfig)
     reid: ReIDConfig = field(default_factory=ReIDConfig)
+    face_recognition: FaceRecognitionConfig = field(default_factory=FaceRecognitionConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     flat_visit: FlatVisitConfig = field(default_factory=FlatVisitConfig)
+    seat_monitoring: SeatMonitoringConfig = field(default_factory=SeatMonitoringConfig)
     analytics: AnalyticsConfig = field(default_factory=AnalyticsConfig)
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)
     performance: PerformanceConfig = field(default_factory=PerformanceConfig)
@@ -190,6 +238,14 @@ class Config:
     @property
     def model_file(self) -> Path:
         return self.paths.models / self.detection.model_path
+
+    @property
+    def face_detector_file(self) -> Path:
+        return self.paths.models / self.face_recognition.detector_model
+
+    @property
+    def face_recognizer_file(self) -> Path:
+        return self.paths.models / self.face_recognition.recognizer_model
 
     @property
     def database_url(self) -> str:
@@ -263,11 +319,27 @@ def _load_env_overrides(cfg: Config) -> None:
         for f in fields(section):
             env_key = f"{prefix}{f.name.upper()}"
             if env_key in os.environ:
+                raw_val = os.environ[env_key]
                 current = getattr(section, f.name)
-                setattr(section, f.name, _coerce(current, os.environ[env_key]))
+                if raw_val == "" and current is None:
+                    continue
+                setattr(section, f.name, _coerce(current, raw_val))
+
+    if not cfg.llm.api_key:
+        provider_env = {
+            "groq": "GROQ_API_KEY",
+            "gemini": "GEMINI_API_KEY",
+            "openai": "OPENAI_API_KEY",
+            "claude": "ANTHROPIC_API_KEY",
+            "ollama": "OLLAMA_API_KEY",
+        }.get((cfg.llm.provider or "").lower().strip())
+        if provider_env and os.environ.get(provider_env):
+            cfg.llm.api_key = os.environ[provider_env]
 
 
 def load_config(config_path: Optional[Path] = None) -> Config:
+    if load_dotenv is not None:
+        load_dotenv(PROJECT_ROOT / ".env", override=False)
     cfg = Config()
     _apply_overrides(cfg, _load_yaml_overrides(config_path))
     _load_env_overrides(cfg)

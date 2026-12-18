@@ -1,4 +1,4 @@
-# Streamlit base theme for CafeAnalytics.
+# Streamlit base theme for Employee Seat Monitor.
 # Custom component styling is injected as CSS at runtime (see
 # dashboard/theme.py); this file sets the framework-level palette so
 # native widgets match the brand.

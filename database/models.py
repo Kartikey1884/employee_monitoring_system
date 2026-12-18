@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     Text,
     TypeDecorator,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -213,6 +214,126 @@ class Report(Base, TimestampMixin):
     generated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class EmployeeModel(Base, TimestampMixin):
+    """Stores enrolled employees and their facial recognition embeddings."""
+    __tablename__ = "employees"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    employee_code: Mapped[str] = mapped_column(String(32), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(64), index=True)
+    role: Mapped[str] = mapped_column(String(32), default="sales_person", index=True)
+    department: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    embeddings: Mapped[Optional[list]] = mapped_column(JSONEncoded, nullable=True)
+    face_image_path: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    sample_images: Mapped[Optional[list]] = mapped_column(JSONEncoded, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    last_seen: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, onupdate=utcnow
+    )
+
+
+class EmployeeAttendanceModel(Base, TimestampMixin):
+    """Tracks employee recognition sightings and shift/presence duration per session."""
+    __tablename__ = "employee_attendance"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(String(64), index=True)
+    employee_code: Mapped[str] = mapped_column(String(32), index=True)
+    employee_name: Mapped[str] = mapped_column(String(64))
+    role: Mapped[str] = mapped_column(String(32), default="sales_person")
+    global_id: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    first_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    last_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    duration_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    sighting_count: Mapped[int] = mapped_column(Integer, default=1)
+    snapshot_path: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    is_present: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+
+    __table_args__ = (
+        Index("idx_emp_att_session_code", "session_id", "employee_code"),
+    )
+
+
+# =========================================================================
+# EMPLOYEE SEAT MONITORING & PERFORMANCE SUMMARIES
+# =========================================================================
+
+class SeatSessionModel(Base, TimestampMixin):
+    """Stores individual on-seat and away intervals per monitored seat zone."""
+    __tablename__ = "seat_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_session_id: Mapped[str] = mapped_column(String(64), index=True)
+    seat_name: Mapped[str] = mapped_column(String(64), index=True)
+    employee_code: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)
+    employee_name: Mapped[str] = mapped_column(String(64), default="")
+    department: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    state: Mapped[str] = mapped_column(String(16), index=True)  # "on_seat" or "away"
+    start_time: Mapped[datetime] = mapped_column(DateTime, index=True, default=utcnow)
+    end_time: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, index=True)
+    duration_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    avg_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+
+    __table_args__ = (
+        Index("idx_seat_sess_run_seat", "run_session_id", "seat_name", "is_active"),
+        Index("idx_seat_sess_emp_time", "employee_code", "start_time"),
+        Index("idx_seat_sess_start_state", "start_time", "state"),
+    )
+
+
+class SeatHourlySummaryModel(Base, TimestampMixin):
+    """Stores hourly on-seat, away, and break aggregates per seat and date."""
+    __tablename__ = "seat_hourly_summaries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    summary_date: Mapped[date] = mapped_column(Date, index=True)
+    hour: Mapped[int] = mapped_column(Integer, index=True)
+    seat_name: Mapped[str] = mapped_column(String(64), index=True)
+    employee_code: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)
+    employee_name: Mapped[str] = mapped_column(String(64), default="")
+    department: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    on_seat_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    away_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    observed_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    break_count: Mapped[int] = mapped_column(Integer, default=0)
+
+    __table_args__ = (
+        UniqueConstraint("summary_date", "hour", "seat_name", name="uq_seat_hourly_date_hour_seat"),
+    )
+
+
+class SeatDailySummaryModel(Base, TimestampMixin):
+    """Stores daily performance criteria metrics per seat and employee."""
+    __tablename__ = "seat_daily_summaries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    summary_date: Mapped[date] = mapped_column(Date, index=True)
+    seat_name: Mapped[str] = mapped_column(String(64), index=True)
+    employee_code: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)
+    employee_name: Mapped[str] = mapped_column(String(64), default="")
+    department: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    first_seated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    last_seated_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    on_seat_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    away_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    observed_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    scheduled_seconds: Mapped[float] = mapped_column(Float, default=28800.0)
+    utilization_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    break_count: Mapped[int] = mapped_column(Integer, default=0)
+    longest_stretch_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    longest_away_seconds: Mapped[float] = mapped_column(Float, default=0.0)
+    late_minutes: Mapped[float] = mapped_column(Float, default=0.0)
+    early_exit_minutes: Mapped[float] = mapped_column(Float, default=0.0)
+    performance_score: Mapped[float] = mapped_column(Float, default=0.0)
+
+    __table_args__ = (
+        UniqueConstraint("summary_date", "seat_name", name="uq_seat_daily_date_seat"),
+    )
+
+
 class Setting(Base):
     __tablename__ = "settings"
 
@@ -229,6 +350,11 @@ __all__ = [
     "FlatVisitSessionModel",
     "GlobalPersonModel",
     "LLMDecisionLogModel",
+    "EmployeeModel",
+    "EmployeeAttendanceModel",
+    "SeatSessionModel",
+    "SeatHourlySummaryModel",
+    "SeatDailySummaryModel",
     "Visit",
     "TrackEvent",
     "AnalyticsSnapshot",

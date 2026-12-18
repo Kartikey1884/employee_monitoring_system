@@ -71,6 +71,15 @@ class CustomerAnalytics(BaseAnalyzer):
         return False
 
     def update(self, track_result: TrackFrameResult) -> None:
+        for track in track_result.active_tracks:
+            if not self._matches_role(track.role) and track.track_id in self._unique_ids:
+                self._unique_ids.discard(track.track_id)
+                self._entries = max(0, self._entries - 1)
+                if self.db is not None:
+                    visit_id = self._open_visits.pop(track.track_id, None)
+                    if visit_id is not None:
+                        self.db.close_visit(visit_id, exit_time=track.last_seen)
+
         active = [t for t in track_result.active_tracks if self._matches_role(t.role)]
         self._current = len(active)
         self._occupancy.add(self._current)

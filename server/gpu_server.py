@@ -95,7 +95,7 @@ async def detect(
             imgsz=imgsz,
             classes=target_classes if target_classes else [0],
             device=DEVICE,
-            half=True if "cuda" in DEVICE else False,
+            quantize=True if "cuda" in DEVICE else False,
             verbose=False,
         )
 

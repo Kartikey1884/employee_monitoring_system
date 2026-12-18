@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 # pyrefly: ignore [missing-import]
 import torchvision.models as models
 # pyrefly: ignore [missing-import]
@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 from config import Config, get_config
+from tracking.face_recognizer import EmployeeFaceRegistry, EmployeeMatch, FaceDetection, FaceRecognizer
 from utils.logger import get_logger
 from utils.timeutils import utcnow
 
@@ -43,6 +44,11 @@ class GlobalPerson:
     role: str = "visitor"  # "visitor" or "sales_person"
     embedding: Optional[np.ndarray] = None  # Primary representative embedding
     embeddings: List[np.ndarray] = field(default_factory=list)  # Multi-view memory bank (up to 12 templates)
+    face_embedding: Optional[np.ndarray] = None  # Representative 128-D SFace embedding
+    face_embeddings: List[np.ndarray] = field(default_factory=list)  # Multi-view face templates
+    employee_code: Optional[str] = None  # Matched enrolled employee ID (e.g. EMP-001)
+    face_confidence: float = 0.0
+    face_box_last: Optional[Tuple[int, int, int, int]] = None  # Latest face bbox in frame coords
     clothing_signatures: List[ClothingSignature] = field(default_factory=list)  # Clothing memory bank
     semantic_profile: Optional[PersonSemanticProfile] = None  # LLM extracted persona and clothing profile
     llm_reasoning: str = ""  # Latest LLM decision reasoning
@@ -52,6 +58,7 @@ class GlobalPerson:
     visit_count: int = 1
     is_active: bool = True
     current_track_id: Optional[int] = None
+    created_track_id: Optional[int] = None
     last_active_timestamp: Optional[datetime] = None
     thumbnail_path: Optional[str] = None
     thumbnail_base64: Optional[str] = None
@@ -76,6 +83,27 @@ class GlobalPerson:
             if norm > 1e-6:
                 self.embedding = updated / norm
 
+    def add_face_embedding(self, embedding: Optional[np.ndarray], max_templates: int = 8) -> None:
+        """Adds a normalized facial embedding to the person's facial memory bank."""
+        if embedding is None or embedding.size == 0:
+            return
+        flat = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(flat))
+        if norm <= 1e-6:
+            return
+        unit = flat / norm
+        self.face_embeddings.append(unit)
+        if len(self.face_embeddings) > max_templates:
+            self.face_embeddings.pop(0)
+
+        if self.face_embedding is None:
+            self.face_embedding = unit.copy()
+        else:
+            updated = 0.80 * self.face_embedding + 0.20 * unit
+            u_norm = float(np.linalg.norm(updated))
+            if u_norm > 1e-6:
+                self.face_embedding = updated / u_norm
+
     def update_dwell(self, current_ts: datetime) -> None:
         if self.last_active_timestamp is not None:
             delta = (current_ts - self.last_active_timestamp).total_seconds()
@@ -97,6 +125,8 @@ class GlobalPerson:
             "person_number": self.person_number,
             "display_name": self.display_name,
             "role": self.role,
+            "employee_code": self.employee_code,
+            "face_confidence": round(self.face_confidence, 3),
             "first_seen": self.first_seen.isoformat(),
             "last_seen": self.last_seen.isoformat(),
             "total_dwell_seconds": round(self.total_dwell_seconds, 1),
@@ -263,12 +293,25 @@ class ReIDFeatureExtractor:
 class PersonGallery:
     """Maintains unique registered persons with multi-view appearance memory banks and ReID."""
 
-    def __init__(self, config: Optional[Config] = None) -> None:
+    def __init__(
+        self,
+        config: Optional[Config] = None,
+        db: Optional[Any] = None,
+        face_recognizer: Optional[FaceRecognizer] = None,
+        employee_registry: Optional[EmployeeFaceRegistry] = None,
+    ) -> None:
         self.config = config or get_config()
+        self.db = db
         self.reid_cfg = self.config.reid
+        self.face_cfg = self.config.face_recognition
         self.extractor = ReIDFeatureExtractor(self.config)
         self.similarity_threshold = self.reid_cfg.similarity_threshold
         self.momentum = self.reid_cfg.momentum
+
+        self.face_recognizer = face_recognizer or FaceRecognizer(self.config)
+        self.employee_registry = employee_registry or EmployeeFaceRegistry(
+            self.config, db=self.db, recognizer=self.face_recognizer
+        )
 
         self._persons: Dict[str, GlobalPerson] = {}
         self._track_to_global: Dict[int, str] = {}
@@ -279,6 +322,100 @@ class PersonGallery:
         self.llm_decisions: List[LLMReIDDecision] = []
         self.thumbnails_dir = self.config.paths.thumbnails
         self.thumbnails_dir.mkdir(parents=True, exist_ok=True)
+
+    def reload_employees(self) -> int:
+        count = self.employee_registry.reload()
+        # Re-check active/existing gallery persons against updated employee registry
+        for person in list(self._persons.values()):
+            if person.face_embeddings:
+                match = self.employee_registry.match_embedding(person.face_embeddings[-1])
+                if match is not None:
+                    self._apply_employee_match(person, match, utcnow())
+        return count
+
+    def _apply_employee_match(
+        self,
+        person: GlobalPerson,
+        emp_match: EmployeeMatch,
+        timestamp: datetime,
+    ) -> None:
+        person.employee_code = emp_match.employee_code
+        person.display_name = emp_match.name
+        person.face_confidence = max(person.face_confidence, float(emp_match.similarity))
+        if self.face_cfg.auto_classify_employee:
+            person.role = emp_match.role or "sales_person"
+            if person.role == "sales_person":
+                self._sales_persons.add(person.global_id)
+        if person.semantic_profile is not None:
+            person.semantic_profile.suggested_role = person.role
+
+    def _find_person_by_employee_code(self, employee_code: str) -> Optional[GlobalPerson]:
+        for person in self._persons.values():
+            if person.employee_code == employee_code:
+                return person
+        return None
+
+    def _merge_into_existing_person(
+        self,
+        target: GlobalPerson,
+        source: GlobalPerson,
+        track_id: int,
+        timestamp: datetime,
+    ) -> GlobalPerson:
+        if target.global_id == source.global_id:
+            return target
+
+        # Only merge & remove `source` if `source` was provisionally created solely for this track.
+        # If `source` is an already-established earlier person that this track was briefly mis-matched to
+        # (e.g. while facing away), detach this track without deleting `source`'s history.
+        is_provisional_for_track = (
+            source.created_track_id == track_id and source.visit_count <= 1
+        )
+        if is_provisional_for_track:
+            for sig in source.clothing_signatures:
+                target.add_feature_template(sig)
+            for femb in source.face_embeddings:
+                target.add_face_embedding(femb, max_templates=self.face_cfg.max_embeddings_per_person)
+            target.total_dwell_seconds += source.total_dwell_seconds
+            target.frames_tracked += source.frames_tracked
+            if source.first_seen < target.first_seen:
+                target.first_seen = source.first_seen
+            self._persons.pop(source.global_id, None)
+            self._sales_persons.discard(source.global_id)
+            logger.info(
+                "Merged provisional %s into recognized employee %s (%s) on Track #%d.",
+                source.global_id,
+                target.global_id,
+                target.employee_code,
+                track_id,
+            )
+        else:
+            source.mark_left()
+            logger.info(
+                "Rebound Track #%d from %s to recognized employee %s (%s).",
+                track_id,
+                source.global_id,
+                target.global_id,
+                target.employee_code,
+            )
+
+        if (timestamp - target.last_seen).total_seconds() >= 20.0:
+            target.visit_count += 1
+        target.is_active = True
+        target.current_track_id = track_id
+        target.face_box_last = source.face_box_last
+        target.update_dwell(timestamp)
+        self._track_to_global[track_id] = target.global_id
+        return target
+
+    @staticmethod
+    def _face_box_to_frame(
+        face_det: Optional[FaceDetection], x1: int, y1: int
+    ) -> Optional[Tuple[int, int, int, int]]:
+        if face_det is None:
+            return None
+        fx1, fy1, fx2, fy2 = face_det.bbox
+        return (x1 + fx1, y1 + fy1, x1 + fx2, y1 + fy2)
 
     def designate_sales_person(self, global_id: str, is_sales: bool = True, name: Optional[str] = None) -> None:
         person = self._persons.get(global_id)
@@ -300,9 +437,6 @@ class PersonGallery:
         if person is not None:
             person.display_name = name
 
-    def get_all_persons(self) -> List[GlobalPerson]:
-        return list(self._persons.values())
-
     def get_person(self, global_id: str) -> Optional[GlobalPerson]:
         return self._persons.get(global_id)
 
@@ -313,7 +447,7 @@ class PersonGallery:
     def get_all_persons(self, min_dwell_seconds: float = 2.5, min_frames: int = 10) -> List[GlobalPerson]:
         valid = []
         for p in self._persons.values():
-            if p.role == "sales_person":
+            if p.role in ("sales_person", "staff") or p.employee_code is not None:
                 valid.append(p)
                 continue
             # Exclude non-human / TV screen video detections (horses, animals, posters)
@@ -404,6 +538,12 @@ class PersonGallery:
         # Extract immediate visual persona profile (instant 2ms)
         current_profile = self.profiler._extract_local_vision_profile(crop, f"Track-{track_id}")
 
+        # Active tracks present on other bounding boxes in THIS exact frame
+        active_ids = active_frame_track_ids or set()
+        current_face: Optional[FaceDetection] = None
+        emp_match: Optional[EmployeeMatch] = None
+        face_box_frame: Optional[Tuple[int, int, int, int]] = None
+
         # REJECT NON-HUMAN CROPS (Animals on TV, posters, non-human artifacts)
         if current_profile and (
             not current_profile.is_human
@@ -416,6 +556,10 @@ class PersonGallery:
                 person_number=0,
                 display_name="Non-human",
                 role="non_human",
+                face_embedding=None,
+                face_embeddings=[],
+                face_confidence=0.0,
+                face_box_last=None,
                 semantic_profile=current_profile,
                 first_seen=timestamp,
                 last_seen=timestamp,
@@ -423,26 +567,157 @@ class PersonGallery:
             )
             return dummy, False, 0.0
 
-        # Active tracks present on other bounding boxes in THIS exact frame
-        active_ids = active_frame_track_ids or set()
+        # Face detection & Employee Recognition check
+        if self.face_cfg.enabled and self.face_recognizer.is_ready and crop.size > 0:
+            current_face, emp_match = self.employee_registry.identify_crop(crop)
+            face_box_frame = self._face_box_to_frame(current_face, x1, y1)
+
+        if emp_match is not None:
+            existing_emp = self._find_person_by_employee_code(emp_match.employee_code)
+            if existing_emp is not None and not (
+                existing_emp.current_track_id is not None
+                and existing_emp.current_track_id != track_id
+                and existing_emp.is_active
+                and existing_emp.current_track_id in active_ids
+            ):
+                was_inactive = not existing_emp.is_active
+                time_since_seen = (
+                    (timestamp - existing_emp.last_seen).total_seconds()
+                    if existing_emp.last_seen
+                    else 999.0
+                )
+                if current_signature is not None:
+                    existing_emp.add_feature_template(current_signature)
+                if current_face is not None and current_face.embedding is not None:
+                    existing_emp.add_face_embedding(
+                        current_face.embedding, max_templates=self.face_cfg.max_embeddings_per_person
+                    )
+                existing_emp.face_box_last = face_box_frame
+                self._apply_employee_match(existing_emp, emp_match, timestamp)
+                reason = (
+                    f"Face Recognition matched enrolled employee {emp_match.name} "
+                    f"({emp_match.employee_code}) at {emp_match.similarity:.0%} similarity."
+                )
+                existing_emp.llm_reasoning = reason
+                if was_inactive and time_since_seen >= 20.0:
+                    existing_emp.visit_count += 1
+                existing_emp.is_active = True
+                existing_emp.current_track_id = track_id
+                existing_emp.update_dwell(timestamp)
+                self._track_to_global[track_id] = existing_emp.global_id
+                self.llm_decisions.append(
+                    LLMReIDDecision(
+                        timestamp=timestamp,
+                        track_id=track_id,
+                        decision="MATCH",
+                        matched_global_id=existing_emp.global_id,
+                        confidence=emp_match.similarity,
+                        reasoning=reason,
+                        persona_summary=current_profile.persona_summary,
+                        engine="face_recognition:yunet+sface",
+                    )
+                )
+                if len(self.llm_decisions) > 50:
+                    self.llm_decisions.pop(0)
+                return existing_emp, False, emp_match.similarity
+
+            # First sighting of this enrolled employee in the current session
+            gid = f"P-{self._next_person_idx:03d}"
+            self._next_person_idx += 1
+            thumb_path, thumb_b64 = self._save_thumbnail(crop, gid)
+            crop_q = _compute_crop_quality(crop)
+            reason = (
+                f"Face Recognition identified enrolled employee {emp_match.name} "
+                f"({emp_match.employee_code}) at {emp_match.similarity:.0%} similarity."
+            )
+            person = GlobalPerson(
+                global_id=gid,
+                person_number=self._next_person_idx - 1,
+                display_name=emp_match.name,
+                role=emp_match.role if self.face_cfg.auto_classify_employee else "visitor",
+                employee_code=emp_match.employee_code,
+                face_confidence=emp_match.similarity,
+                face_box_last=face_box_frame,
+                embedding=current_signature.composite if current_signature else None,
+                semantic_profile=current_profile,
+                llm_reasoning=reason,
+                first_seen=timestamp,
+                last_seen=timestamp,
+                total_dwell_seconds=0.0,
+                visit_count=1,
+                is_active=True,
+                current_track_id=track_id,
+                created_track_id=track_id,
+                last_active_timestamp=timestamp,
+                thumbnail_path=thumb_path,
+                thumbnail_base64=thumb_b64,
+                thumbnail_quality=crop_q,
+            )
+            if current_signature is not None:
+                person.add_feature_template(current_signature)
+            if current_face is not None and current_face.embedding is not None:
+                person.add_face_embedding(
+                    current_face.embedding, max_templates=self.face_cfg.max_embeddings_per_person
+                )
+            self._apply_employee_match(person, emp_match, timestamp)
+            self._persons[gid] = person
+            self._track_to_global[track_id] = gid
+            self.llm_decisions.append(
+                LLMReIDDecision(
+                    timestamp=timestamp,
+                    track_id=track_id,
+                    decision="NEW_PERSON",
+                    matched_global_id=gid,
+                    confidence=emp_match.similarity,
+                    reasoning=reason,
+                    persona_summary=current_profile.persona_summary,
+                    engine="face_recognition:yunet+sface",
+                )
+            )
+            if len(self.llm_decisions) > 50:
+                self.llm_decisions.pop(0)
+            logger.info(
+                "Face Recognition identified employee %s (%s) as %s on Track #%d (sim=%.2f).",
+                emp_match.name,
+                emp_match.employee_code,
+                gid,
+                track_id,
+                emp_match.similarity,
+            )
+            return person, True, emp_match.similarity
 
         candidate_matches: List[Tuple[GlobalPerson, float]] = []
 
-        if current_signature is not None and len(self._persons) > 0:
+        if len(self._persons) > 0 and (current_signature is not None or (current_face is not None and current_face.embedding is not None)):
             for person in self._persons.values():
                 # PHYSICAL EXCLUSION: If person is actively detected on another bounding box in this CURRENT frame
                 if person.current_track_id is not None and person.current_track_id != track_id:
                     if person.is_active and person.current_track_id in active_ids:
                         continue
 
-                person_sim = 0.0
-                if person.clothing_signatures:
-                    for stored_sig in person.clothing_signatures:
-                        s = self.extractor.compute_similarity(current_signature, stored_sig)
-                        if s > person_sim:
-                            person_sim = s
-                elif person.embedding is not None:
-                    person_sim = float(np.dot(current_signature.composite, person.embedding))
+                body_sim = 0.0
+                if current_signature is not None:
+                    if person.clothing_signatures:
+                        for stored_sig in person.clothing_signatures:
+                            s = self.extractor.compute_similarity(current_signature, stored_sig)
+                            if s > body_sim:
+                                body_sim = s
+                    elif person.embedding is not None:
+                        body_sim = float(np.dot(current_signature.composite, person.embedding))
+
+                person_sim = body_sim
+                if current_face is not None and current_face.embedding is not None and person.face_embeddings:
+                    face_sim = self.face_recognizer.compute_best_similarity(
+                        current_face.embedding, person.face_embeddings
+                    )
+                    if face_sim >= self.face_cfg.cosine_threshold:
+                        w_face = float(self.face_cfg.reid_face_weight)
+                        blended = (1.0 - w_face) * body_sim + w_face * min(1.0, face_sim + 0.25)
+                        face_boost = min(1.0, face_sim + 0.35)
+                        person_sim = max(body_sim, blended, face_boost)
+                    elif face_sim < 0.18 and body_sim < 0.85:
+                        # Different face clearly visible -> reduce clothing-only match confidence
+                        person_sim = body_sim * 0.72
 
                 # Allow eligible candidate if similarity is plausible
                 if person_sim >= 0.38:
@@ -470,6 +745,11 @@ class PersonGallery:
 
             if current_signature is not None:
                 person.add_feature_template(current_signature)
+            if current_face is not None and current_face.embedding is not None:
+                person.add_face_embedding(
+                    current_face.embedding, max_templates=self.face_cfg.max_embeddings_per_person
+                )
+            person.face_box_last = face_box_frame
 
             # Only update profile if current crop is higher quality
             crop_q = _compute_crop_quality(crop)
@@ -513,6 +793,10 @@ class PersonGallery:
             display_name=f"Visitor #{self._next_person_idx - 1}",
             role="visitor",
             embedding=current_signature.composite if current_signature else None,
+            face_embedding=current_face.embedding if current_face is not None else None,
+            face_embeddings=[current_face.embedding] if (current_face is not None and current_face.embedding is not None) else [],
+            face_confidence=0.0,
+            face_box_last=face_box_frame,
             semantic_profile=current_profile,
             llm_reasoning=reid_decision.reasoning,
             first_seen=timestamp,
@@ -521,6 +805,7 @@ class PersonGallery:
             visit_count=1,
             is_active=True,
             current_track_id=track_id,
+            created_track_id=track_id,
             last_active_timestamp=timestamp,
             thumbnail_path=thumb_path,
             thumbnail_base64=thumb_b64,
@@ -553,10 +838,11 @@ class PersonGallery:
         box: Tuple[float, float, float, float],
         track_id: int,
         timestamp: Optional[datetime] = None,
+        active_frame_track_ids: Optional[set[int]] = None,
     ) -> Optional[GlobalPerson]:
         """
-        Periodically captures additional viewpoints/poses and dynamically upgrades
-        thumbnails and semantic persona profiles whenever a clearer, full-body crop appears.
+        Periodically captures additional viewpoints/poses, runs late face recognition
+        for persons who entered facing away, and dynamically upgrades thumbnails/profiles.
         """
         gid = self._track_to_global.get(track_id)
         if not gid:
@@ -577,6 +863,65 @@ class PersonGallery:
 
         if crop.size > 0 and crop.shape[0] >= self.reid_cfg.crop_min_size and crop.shape[1] >= self.reid_cfg.crop_min_size:
             current_q = _compute_crop_quality(crop)
+
+            # Periodic Face Recognition check (frequent while unidentified or few face samples)
+            interval = max(1, int(self.face_cfg.process_interval_frames))
+            check_interval = interval if (person.employee_code is None or len(person.face_embeddings) < 3) else (interval * 3)
+            if self.face_cfg.enabled and self.face_recognizer.is_ready and (person.frames_tracked % check_interval == 0):
+                face_det, emp_match = self.employee_registry.identify_crop(crop)
+                person.face_box_last = self._face_box_to_frame(face_det, x1, y1)
+                if face_det is not None and face_det.embedding is not None:
+                    person.add_face_embedding(
+                        face_det.embedding, max_templates=self.face_cfg.max_embeddings_per_person
+                    )
+                    if emp_match is not None:
+                        active_ids = active_frame_track_ids or set()
+                        existing_emp = self._find_person_by_employee_code(emp_match.employee_code)
+                        if (
+                            existing_emp is not None
+                            and existing_emp.global_id != person.global_id
+                            and not (
+                                existing_emp.current_track_id is not None
+                                and existing_emp.current_track_id != track_id
+                                and existing_emp.is_active
+                                and existing_emp.current_track_id in active_ids
+                            )
+                        ):
+                            person = self._merge_into_existing_person(
+                                existing_emp, person, track_id, timestamp or utcnow()
+                            )
+                            gid = person.global_id
+
+                        was_unrecognized = person.employee_code != emp_match.employee_code
+                        self._apply_employee_match(person, emp_match, timestamp or utcnow())
+                        if was_unrecognized:
+                            reason = (
+                                f"Face Recognition identified enrolled employee {emp_match.name} "
+                                f"({emp_match.employee_code}) at {emp_match.similarity:.0%} similarity."
+                            )
+                            person.llm_reasoning = reason
+                            self.llm_decisions.append(
+                                LLMReIDDecision(
+                                    timestamp=timestamp or utcnow(),
+                                    track_id=track_id,
+                                    decision="MATCH",
+                                    matched_global_id=person.global_id,
+                                    confidence=emp_match.similarity,
+                                    reasoning=reason,
+                                    persona_summary=person.semantic_profile.persona_summary if person.semantic_profile else emp_match.name,
+                                    engine="face_recognition:yunet+sface",
+                                )
+                            )
+                            if len(self.llm_decisions) > 50:
+                                self.llm_decisions.pop(0)
+                            logger.info(
+                                "Late Face Recognition identified %s as employee %s (%s, sim=%.2f).",
+                                gid,
+                                emp_match.name,
+                                emp_match.employee_code,
+                                emp_match.similarity,
+                            )
+
             # Upgrade thumbnail and profile if current view is significantly clearer/fuller
             if current_q > (person.thumbnail_quality + 0.12) or (person.thumbnail_quality < 0.45 and current_q > 0.50):
                 thumb_path, thumb_b64 = self._save_thumbnail(crop, gid)
@@ -585,8 +930,8 @@ class PersonGallery:
                     person.thumbnail_base64 = thumb_b64
                     person.thumbnail_quality = current_q
                     upgraded_profile = self.profiler._extract_local_vision_profile(crop, gid)
-                    if person.role == "sales_person":
-                        upgraded_profile.suggested_role = "sales_person"
+                    if person.role in ("sales_person", "staff"):
+                        upgraded_profile.suggested_role = person.role
                     person.semantic_profile = upgraded_profile
                     self.profiler.profile_person_async(crop, person)
                     logger.debug("📸 Upgraded thumbnail and profile for %s (Quality: %.2f)", gid, current_q)
@@ -611,4 +956,6 @@ class PersonGallery:
         self._track_to_global.clear()
         self._next_person_idx = 1
         self._sales_persons.clear()
+        if self.db is not None:
+            self.employee_registry.reload()
         logger.info("PersonGallery reset.")

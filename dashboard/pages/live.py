@@ -187,11 +187,18 @@ def _live_view() -> None:
                 
                 # LLM Persona summary
                 persona_str = gp.semantic_profile.persona_summary if (gp and gp.semantic_profile) else "Analyzing..."
-                
+                if gp and gp.employee_code:
+                    face_str = f"🪪 {gp.employee_code} ({int(gp.face_confidence * 100)}%)"
+                elif gp and getattr(gp, "face_embeddings", None):
+                    face_str = f"Face captured ({len(gp.face_embeddings)})"
+                else:
+                    face_str = "Scanning..."
+
                 rows.append({
                     "Global ID": gid,
                     "Name": name,
                     "Role": role,
+                    "Face ID": face_str,
                     "Stay Time": stay_str,
                     "🤖 AI Persona": persona_str,
                 })
@@ -252,10 +259,27 @@ def _live_view() -> None:
                     st.rerun()
             with col_tg2:
                 agent_name = st.text_input("Name", value=cur_p.display_name if cur_p else "", key="live_agent_name", label_visibility="collapsed", placeholder="Agent Name")
-                if st.button("Save Name", use_container_width=True, key="live_btn_save_name"):
-                    state.designate_sales_agent(selected_gid, is_sales=cur_is_sales, name=agent_name)
-                    st.success(f"Renamed {selected_gid} to {agent_name}!")
-                    st.rerun()
+                b1, b2 = st.columns(2)
+                with b1:
+                    if st.button("Save Name", width="stretch", key="live_btn_save_name"):
+                        state.designate_sales_agent(selected_gid, is_sales=cur_is_sales, name=agent_name)
+                        st.success(f"Renamed {selected_gid} to {agent_name}!")
+                        st.rerun()
+                with b2:
+                    if st.button("🪪 Enroll Face", width="stretch", key="live_btn_enroll_emp", help="Save face into persistent Employee Registry for automatic recognition"):
+                        reg = state.get_employee_registry()
+                        emp_code = (cur_p.employee_code if cur_p and cur_p.employee_code else reg.next_employee_code())
+                        ok, msg = state.enroll_person_as_employee(
+                            global_id=selected_gid,
+                            employee_code=emp_code,
+                            name=agent_name or (cur_p.display_name if cur_p else emp_code),
+                            role="sales_person",
+                        )
+                        if ok:
+                            st.success(msg)
+                            st.rerun()
+                        else:
+                            st.error(msg)
 
 
 def render() -> None:

@@ -39,8 +39,42 @@ def _thresholds(cfg, db) -> None:
                                   float(cfg.analytics.table_occupied_seconds), 0.5)
     wait_alert = c8.number_input("Queue wait alert (s)", 10, 3600,
                                  int(cfg.analytics.queue_wait_alert_seconds))
-    mode = c9.selectbox("Staff strategy", ["zone", "color", "manual"],
-                        index=["zone", "color", "manual"].index(cfg.analytics.staff_classification))
+    staff_modes = ["zone", "color", "manual", "face"]
+    curr_mode_idx = staff_modes.index(cfg.analytics.staff_classification) if cfg.analytics.staff_classification in staff_modes else 0
+    mode = c9.selectbox("Staff strategy", staff_modes, index=curr_mode_idx)
+
+    section_title("Face Recognition & Employee Tracking", "🪪")
+    fc1, fc2, fc3 = st.columns(3)
+    face_enabled = fc1.toggle("Enable Face Recognition", value=bool(cfg.face_recognition.enabled))
+    auto_emp = fc2.toggle("Auto-tag Recognized Employees", value=bool(cfg.face_recognition.auto_classify_employee))
+    emp_thr = fc3.slider(
+        "Employee Face Match Threshold",
+        0.25,
+        0.75,
+        float(cfg.face_recognition.employee_cosine_threshold),
+        0.02,
+    )
+    fc4, fc5, fc6 = st.columns(3)
+    vis_thr = fc4.slider(
+        "Visitor Face Re-ID Threshold",
+        0.25,
+        0.75,
+        float(cfg.face_recognition.cosine_threshold),
+        0.02,
+    )
+    face_weight = fc5.slider(
+        "Re-ID Face Weight",
+        0.0,
+        1.0,
+        float(cfg.face_recognition.reid_face_weight),
+        0.05,
+    )
+    face_interval = fc6.number_input(
+        "Face Check Interval (frames)",
+        1,
+        30,
+        int(cfg.face_recognition.process_interval_frames),
+    )
 
     if st.button("💾 Apply & save settings"):
         updates = {
@@ -53,6 +87,12 @@ def _thresholds(cfg, db) -> None:
             "analytics.table_occupied_seconds": float(table_dwell),
             "analytics.queue_wait_alert_seconds": float(wait_alert),
             "analytics.staff_classification": mode,
+            "face_recognition.enabled": bool(face_enabled),
+            "face_recognition.auto_classify_employee": bool(auto_emp),
+            "face_recognition.employee_cosine_threshold": float(emp_thr),
+            "face_recognition.cosine_threshold": float(vis_thr),
+            "face_recognition.reid_face_weight": float(face_weight),
+            "face_recognition.process_interval_frames": int(face_interval),
         }
         for key, value in updates.items():
             sect, attr = key.split(".")

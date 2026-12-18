@@ -112,6 +112,10 @@ def render() -> None:
                     )
 
                 st.markdown(f"**Name:** {p.display_name}")
+                if getattr(p, "employee_code", None):
+                    st.caption(f"🪪 **Face ID:** `{p.employee_code}` ({int(p.face_confidence * 100)}% match)")
+                elif getattr(p, "face_embeddings", None):
+                    st.caption(f"🪪 Face vector captured ({len(p.face_embeddings)} sample(s))")
                 st.markdown(f"**Total Stay Duration:** `{_fmt_duration(p.total_dwell_seconds)}`")
                 st.markdown(f"**Visits Count:** `{p.visit_count}` {'(Returning)' if p.visit_count > 1 else '(First-time)'}")
                 st.caption(f"First seen: {p.first_seen.strftime('%H:%M:%S')} · Last: {p.last_seen.strftime('%H:%M:%S')}")
@@ -133,9 +137,28 @@ def render() -> None:
                 with st.expander("⚙️ Edit Profile"):
                     new_name = st.text_input(f"Name for {p.global_id}", value=p.display_name, key=f"name_{p.global_id}")
                     is_sales = st.checkbox("Mark as Sales Person", value=(p.role == "sales_person"), key=f"role_{p.global_id}")
+                    save_face_emp = st.checkbox(
+                        "Save to Employee Face Registry (auto-recognize in future videos)",
+                        value=bool(getattr(p, "employee_code", None)),
+                        key=f"save_face_{p.global_id}",
+                    )
                     if st.button("Save Changes", key=f"btn_{p.global_id}"):
                         state.designate_sales_agent(p.global_id, is_sales=is_sales, name=new_name)
-                        st.success("Updated!")
+                        if save_face_emp:
+                            reg = state.get_employee_registry()
+                            emp_code = getattr(p, "employee_code", None) or reg.next_employee_code()
+                            ok, msg = state.enroll_person_as_employee(
+                                global_id=p.global_id,
+                                employee_code=emp_code,
+                                name=new_name,
+                                role="sales_person" if is_sales else "staff",
+                            )
+                            if ok:
+                                st.success(msg)
+                            else:
+                                st.warning(f"Role updated, but face enrollment skipped: {msg}")
+                        else:
+                            st.success("Updated!")
                         st.rerun()
 
     st.divider()
@@ -147,8 +170,9 @@ def render() -> None:
         prof = getattr(p, "semantic_profile", None)
         table_rows.append({
             "Global ID": p.global_id,
+            "Employee ID": getattr(p, "employee_code", None) or "—",
             "Name": p.display_name,
-            "Role": "Sales Person" if p.role == "sales_person" else "Visitor",
+            "Role": "Sales Person" if p.role == "sales_person" else ("Staff" if p.role == "staff" else "Visitor"),
             "AI Persona Summary": prof.persona_summary if prof else "Processing...",
             "Upper Clothing": prof.upper_clothing if prof else "—",
             "Lower Clothing": prof.lower_clothing if prof else "—",

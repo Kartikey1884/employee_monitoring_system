@@ -2,59 +2,48 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-
-from utils.timeutils import utcnow
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from analytics.customer import CustomerAnalytics
-from analytics.flat_visits import FlatVisitTracker
 from analytics.heatmap import HeatmapGenerator, TrajectoryRenderer
-from analytics.queue import AlertEvent, QueueAnalytics
-from analytics.staff import StaffAnalytics, StaffClassifier
-from analytics.table import TableOccupancy
+from analytics.performance import PerformanceSummarizer
+from analytics.seat_monitor import SeatAlert, SeatZoneMonitor
 from config import Config, get_config
 from engine.engine import DetectionEngine, FrameResult
+from utils import image as img_utils
 from utils.logger import get_logger
+from utils.timeutils import utcnow
 
 logger = get_logger(__name__)
 
 
 @dataclass
 class OrchestratorMetrics:
-    customer: Dict[str, Any] = field(default_factory=dict)
-    staff: Dict[str, Any] = field(default_factory=dict)
-    table: Dict[str, Any] = field(default_factory=dict)
-    queue: Dict[str, Any] = field(default_factory=dict)
-    flat_visits: Dict[str, Any] = field(default_factory=dict)
+    seats: Dict[str, Any] = field(default_factory=dict)
+    performance: Dict[str, Any] = field(default_factory=dict)
     alerts: List[Dict[str, Any]] = field(default_factory=list)
+    active_persons: int = 0
     fps: float = 0.0
 
     def kpis(self) -> Dict[str, Any]:
-        c, s, t, q, fv = self.customer, self.staff, self.table, self.queue, self.flat_visits
+        s = self.seats
+        tk = self.performance.get("team_kpis", {})
         return {
-            "current_customers": fv.get("active_visitors", c.get("current_customers", 0)),
-            "total_visitors": fv.get("total_unique_visitors", c.get("total_visitors", 0)),
-            "total_flat_visits": fv.get("total_visits", 0),
-            "active_flat_visits": fv.get("active_visits", 0),
-            "active_sales_agents": fv.get("active_sales_agents", s.get("current_staff", 0)),
-            "avg_visitors_per_tour": fv.get("avg_visitors_per_tour", 0.0),
-            "returning_visitors": fv.get("returning_visitors_count", 0),
-            "returning_visitor_rate": fv.get("returning_visitor_rate", 0.0),
-            "current_occupancy": c.get("current_occupancy", 0),
-            "avg_stay_seconds": fv.get("avg_visit_duration_seconds", c.get("avg_stay_seconds", 0.0)),
-            "max_occupancy": c.get("max_occupancy", 0),
-            "peak_hour": c.get("peak_hour"),
-            "occupied_tables": t.get("occupied_tables", 0),
-            "empty_tables": t.get("empty_tables", 0),
-            "available_tables": t.get("available_tables", 0),
-            "occupancy_percentage": t.get("occupancy_percentage", 0.0),
-            "queue_length": q.get("total_queue_length", 0),
-            "avg_wait_seconds": q.get("avg_wait_seconds", 0.0),
-            "longest_wait_seconds": q.get("longest_waiting_seconds", 0.0),
-            "current_staff": s.get("current_staff", 0),
-            "staff_ratio": s.get("staff_to_customer_ratio", 0.0),
+            "total_seats": s.get("total_seats", 0),
+            "occupied_seats": s.get("occupied_seats", 0),
+            "away_seats": s.get("away_seats", 0),
+            "unoccupied_seats": s.get("unoccupied_seats", 0),
+            "occupancy_percentage": s.get("occupancy_percentage", 0.0),
+            "avg_utilization_pct": s.get("avg_utilization_pct", 0.0),
+            "total_on_seat_seconds": s.get("total_on_seat_seconds", 0.0),
+            "total_away_seconds": s.get("total_away_seconds", 0.0),
+            "observed_seconds": s.get("observed_seconds", 0.0),
+            "total_breaks": s.get("total_breaks", 0),
+            "avg_score": tk.get("avg_score", 0.0),
+            "seats_meeting_target": tk.get("seats_meeting_target", 0),
+            "attention_needed": tk.get("attention_needed", 0),
+            "active_persons": self.active_persons,
             "fps": round(self.fps, 1),
         }
 
@@ -65,7 +54,6 @@ class AnalyticsOrchestrator:
         config: Optional[Config] = None,
         db: Optional[Any] = None,
         session_id: Optional[str] = None,
-        staff_mode: Optional[str] = None,
         snapshot_interval_seconds: float = 3.0,
         engine: Optional[DetectionEngine] = None,
     ) -> None:
@@ -74,31 +62,28 @@ class AnalyticsOrchestrator:
         self.session_id = session_id or datetime.now().strftime("session_%Y%m%d_%H%M%S")
         self.snapshot_interval = snapshot_interval_seconds
 
-        self.engine = engine or DetectionEngine(self.config)
-        self.flat_visits = FlatVisitTracker(self.config, db=db)
-        self.classifier = StaffClassifier(self.config, db=db, mode=staff_mode)
-        self.customer = CustomerAnalytics(self.config, db=db, session_id=self.session_id)
-        self.staff = StaffAnalytics(self.config, session_id=self.session_id)
-        self.tables = TableOccupancy(self.config, db=db)
-        self.queues = QueueAnalytics(self.config, db=db, session_id=self.session_id)
+        self.engine = engine or DetectionEngine(self.config, db=db)
+        self.seat_monitor = SeatZoneMonitor(
+            self.config, db=db, session_id=self.session_id
+        )
+        self.summarizer = PerformanceSummarizer(self.config)
         self.trajectory = TrajectoryRenderer(self.config)
 
         if self.db and hasattr(self.engine, "set_exclusion_zones"):
-            ex_zones = [z.points for z in self.db.get_zones(zone_type="exclusion") if z.points]
+            ex_zones = [
+                z.points for z in self.db.get_zones(zone_type="exclusion") if z.points
+            ]
             self.engine.set_exclusion_zones(ex_zones)
 
-        self.heatmap_customer: Optional[HeatmapGenerator] = None
-        self.heatmap_staff: Optional[HeatmapGenerator] = None
-
+        self.heatmap_occupancy: Optional[HeatmapGenerator] = None
         self._last_frame: Optional[np.ndarray] = None
-        self._last_alerts: List[AlertEvent] = []
+        self._last_alerts: List[SeatAlert] = []
         self._last_fps: float = 0.0
+        self._active_persons: int = 0
         self._last_snapshot_ts: Optional[datetime] = None
-        self._global_alert_last: Dict[str, datetime] = {}
-        self._no_staff_since: Optional[datetime] = None
         self._inference_frames = 0
         self._prune_every = 600
-
+        self._emp_db_last_sync: Dict[str, datetime] = {}
 
     def process(
         self,
@@ -114,113 +99,100 @@ class AnalyticsOrchestrator:
 
         tr = result.track_result
         if tr is not None:
+            self._active_persons = len(tr.active_tracks)
             gallery = getattr(self.engine.manager, "gallery", None)
             if gallery is not None:
-                self.flat_visits.update(gallery, result.timestamp)
+                self._sync_employee_sightings(gallery, result.timestamp)
 
-            self.classifier.classify(tr, frame)
-            customer_count = sum(1 for t in tr.active_tracks if t.role == "visitor" or t.role == "customer")
-            self.customer.update(tr)
-            self.staff.update(tr, customer_count=customer_count)
-            self.tables.update(tr)
-            alerts = list(self.queues.update(tr))
-            self.heatmap_customer.update(tr, role="visitor")
-            self.heatmap_staff.update(tr, role="sales_person")
-            alerts.extend(self._evaluate_global_alerts(tr, result.timestamp))
-            self._last_alerts = alerts
+            alerts = self.seat_monitor.update_detections(
+                result.detections, result.timestamp, track_result=tr
+            )
+            if alerts:
+                self._last_alerts = (alerts + self._last_alerts)[:25]
+
+            if self.heatmap_occupancy is not None:
+                self.heatmap_occupancy.update(tr, role=None)
+
             self._maybe_snapshot(result.timestamp)
             self._inference_frames += 1
             if self._inference_frames % self._prune_every == 0:
                 self.engine.manager.prune_finished(keep_last=50)
 
+        # Draw seat zone overlays cleanly on every frame (including interpolated frames)
+        seat_states = self.seat_monitor.get_states()
+        if seat_states:
+            self.engine.annotator.annotate_seats(
+                result.annotated_frame, seat_states, copy=False
+            )
+            occupied = sum(1 for s in seat_states if s.is_occupied_now)
+            total = len(seat_states)
+            avg_u = (
+                sum(s.utilization_pct for s in seat_states) / total if total else 0.0
+            )
+            success_bgr = img_utils.hex_to_bgr(self.config.dashboard.success_color)
+            img_utils.draw_label(
+                result.annotated_frame,
+                f"Seats Occupied: {occupied}/{total} | Avg Util: {avg_u:.0f}%",
+                (8, 78),
+                success_bgr,
+            )
+
         return result
 
-    def designate_sales_agent(self, global_id: str, is_sales: bool = True, name: Optional[str] = None) -> None:
-        """
-        Dynamically updates a person's role across Gallery, TrackManager, FlatVisitTracker, and active bounding boxes.
-        """
+    def reload_employees(self) -> int:
         gallery = getattr(self.engine.manager, "gallery", None)
-        if gallery is not None:
-            gallery.designate_sales_person(global_id, is_sales=is_sales, name=name)
+        count = 0
+        if gallery is not None and hasattr(gallery, "reload_employees"):
+            count = gallery.reload_employees()
+        self.seat_monitor.reload_seats()
+        return count
 
-        if hasattr(self.engine, "manager") and hasattr(self.engine.manager, "set_person_role"):
-            role_str = "sales_person" if is_sales else "visitor"
-            self.engine.manager.set_person_role(global_id, role=role_str, name=name)
-
-        if hasattr(self, "flat_visits"):
-            self.flat_visits.assign_sales_agent(global_id, is_sales=is_sales, name=name)
-
-        logger.info("Orchestrator updated %s role to %s (Sales: %s, Name: %s).", global_id, "sales_person" if is_sales else "visitor", is_sales, name)
+    def _sync_employee_sightings(self, gallery: Any, ts: datetime) -> None:
+        if self.db is None:
+            return
+        for person in gallery.get_all_persons():
+            if not person.employee_code:
+                continue
+            if person.is_active:
+                last_sync = self._emp_db_last_sync.get(person.employee_code)
+                if last_sync is None or (ts - last_sync).total_seconds() >= 2.0:
+                    self._emp_db_last_sync[person.employee_code] = ts
+                    self.db.record_employee_sighting(
+                        session_id=self.session_id,
+                        employee_code=person.employee_code,
+                        employee_name=person.display_name,
+                        role=person.role,
+                        global_id=person.global_id,
+                        seen_at=ts,
+                        confidence=person.face_confidence,
+                        snapshot_path=person.thumbnail_path,
+                    )
+                    self.db.update_employee_last_seen(person.employee_code, seen_at=ts)
+            else:
+                if person.employee_code in self._emp_db_last_sync:
+                    self._emp_db_last_sync.pop(person.employee_code, None)
+                    self.db.close_employee_attendance(
+                        session_id=self.session_id,
+                        employee_code=person.employee_code,
+                        ended_at=ts,
+                    )
 
     def reset(self) -> None:
         self.engine.reset()
-        self.flat_visits.reset()
-        self.classifier.reset()
-        self.customer.reset()
-        self.staff.reset()
-        self.tables.reset()
-        self.queues.reset()
-        if self.heatmap_customer is not None:
-            self.heatmap_customer.reset()
-        if self.heatmap_staff is not None:
-            self.heatmap_staff.reset()
+        self.seat_monitor.reset()
+        if self.heatmap_occupancy is not None:
+            self.heatmap_occupancy.reset()
         self._last_alerts = []
         self._last_snapshot_ts = None
-        self._global_alert_last = {}
-        self._no_staff_since = None
+        self._active_persons = 0
         self._inference_frames = 0
+        self._emp_db_last_sync.clear()
         logger.info("Orchestrator reset (session=%s).", self.session_id)
 
-
     def _ensure_heatmaps(self, frame: np.ndarray) -> None:
-        if self.heatmap_customer is None:
+        if self.heatmap_occupancy is None:
             h, w = frame.shape[:2]
-            self.heatmap_customer = HeatmapGenerator(w, h, self.config)
-            self.heatmap_staff = HeatmapGenerator(w, h, self.config)
-
-    def _evaluate_global_alerts(self, tr, ts: datetime) -> List[AlertEvent]:
-        raised: List[AlertEvent] = []
-        acfg = self.config.analytics
-        customers = sum(1 for t in tr.active_tracks if t.role == "customer")
-        staff = sum(1 for t in tr.active_tracks if t.role == "staff")
-
-        crowd_threshold = acfg.max_capacity * acfg.crowd_alert_ratio
-        if customers >= crowd_threshold:
-            raised.extend(
-                self._maybe_global_alert(
-                    ts, "overcrowd", "critical",
-                    f"Cafe overcrowded: {customers} customers "
-                    f"(capacity {acfg.max_capacity}).",
-                )
-            )
-
-        if staff == 0 and customers > 0:
-            if self._no_staff_since is None:
-                self._no_staff_since = ts
-            elif (ts - self._no_staff_since).total_seconds() >= 10:
-                raised.extend(
-                    self._maybe_global_alert(
-                        ts, "no_staff", "warning",
-                        "No staff detected on the floor while customers are present.",
-                    )
-                )
-        else:
-            self._no_staff_since = None
-
-        return raised
-
-    def _maybe_global_alert(
-        self, ts: datetime, atype: str, severity: str, message: str
-    ) -> List[AlertEvent]:
-        last = self._global_alert_last.get(atype)
-        cooldown = self.config.analytics.alert_cooldown_seconds
-        if last is not None and (ts - last).total_seconds() < cooldown:
-            return []
-        self._global_alert_last[atype] = ts
-        if self.db is not None:
-            self.db.add_alert(atype, message, severity=severity, session_id=self.session_id)
-        logger.info("Global alert [%s] %s", severity, message)
-        return [AlertEvent(atype, severity, message, zone_name="global")]
+            self.heatmap_occupancy = HeatmapGenerator(w, h, self.config)
 
     def _maybe_snapshot(self, ts: datetime) -> None:
         if self.db is None:
@@ -231,61 +203,63 @@ class AnalyticsOrchestrator:
         ):
             return
         self._last_snapshot_ts = ts
-        cm = self.customer.compute()
-        sm = self.staff.compute()
-        tm = self.tables.compute()
-        qm = self.queues.compute()
+        sm = self.seat_monitor.compute()
         self.db.add_snapshot(
             self.session_id,
-            current_customers=cm.current_customers,
-            current_staff=sm.current_staff,
-            occupied_tables=tm.occupied_tables,
-            empty_tables=tm.empty_tables,
-            queue_length=qm.total_queue_length,
-            avg_wait_seconds=qm.avg_wait_seconds,
+            current_customers=self._active_persons,
+            current_staff=sm.occupied_seats,
+            occupied_tables=sm.occupied_seats,
+            empty_tables=sm.away_seats + sm.unoccupied_seats,
+            queue_length=sm.away_seats,
+            avg_wait_seconds=0.0,
             fps=self._last_fps,
+            extra={
+                "avg_utilization_pct": sm.avg_utilization_pct,
+                "total_on_seat_seconds": sm.total_on_seat_seconds,
+                "total_away_seconds": sm.total_away_seconds,
+            },
         )
 
-
     def metrics(self) -> OrchestratorMetrics:
-        gallery = getattr(self.engine.manager, "gallery", None)
-        fv_kpis = self.flat_visits.compute_kpis(gallery) if gallery else {}
+        seat_dict = self.seat_monitor.compute().to_dict()
+        perf = self.summarizer.summarize_live(
+            self.seat_monitor, denominator_mode=self.config.seat_monitoring.denominator_mode
+        )
         return OrchestratorMetrics(
-            customer=self.customer.compute().to_dict(),
-            staff=self.staff.compute().to_dict(),
-            table=self.tables.compute().to_dict(),
-            queue=self.queues.compute().to_dict(),
-            flat_visits=fv_kpis,
+            seats=seat_dict,
+            performance=perf,
             alerts=[
                 {
                     "alert_type": a.alert_type,
                     "severity": a.severity,
                     "message": a.message,
-                    "zone_name": a.zone_name,
+                    "seat_name": a.seat_name,
                 }
                 for a in self._last_alerts
             ],
+            active_persons=self._active_persons,
             fps=self._last_fps,
         )
 
-    def render_heatmap(self, role: str = "customer", overlay: bool = True) -> Optional[np.ndarray]:
-        hm = self.heatmap_customer if role == "customer" else self.heatmap_staff
-        if hm is None:
+    def render_heatmap(self, overlay: bool = True) -> Optional[np.ndarray]:
+        if self.heatmap_occupancy is None:
             return None
         base = self._last_frame if overlay else None
-        return hm.render(base_frame=base)
+        return self.heatmap_occupancy.render(base_frame=base)
 
     def reload_zones(self) -> None:
-        self.tables.reload_tables()
-        self.queues.reload_queues()
-        self.classifier.reload_zones()
+        self.seat_monitor.reload_seats()
         if self.db and hasattr(self.engine, "set_exclusion_zones"):
-            ex_zones = [z.points for z in self.db.get_zones(zone_type="exclusion") if z.points]
+            ex_zones = [
+                z.points for z in self.db.get_zones(zone_type="exclusion") if z.points
+            ]
             self.engine.set_exclusion_zones(ex_zones)
 
     def finalize(self) -> None:
-        self.customer.finalize()
-        if self.db is not None and self._last_frame is not None:
-            self._last_snapshot_ts = None
-            self._maybe_snapshot(utcnow())
-        logger.info("Orchestrator finalised (session=%s).", self.session_id)
+        self.seat_monitor.finalize(utcnow())
+        if self.db is not None:
+            self.db.close_employee_attendance(self.session_id)
+            if self._last_frame is not None:
+                self._last_snapshot_ts = None
+                self._maybe_snapshot(utcnow())
+        logger.info("Orchestrator finalized (session=%s).", self.session_id)

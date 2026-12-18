@@ -53,15 +53,17 @@ class StaffClassifier:
         self, track_result: TrackFrameResult, frame: Optional[np.ndarray] = None
     ) -> List[int]:
         for track in track_result.active_tracks:
-            if track.role == "staff":
+            if track.role in ("staff", "sales_person"):
                 continue
             if self._is_staff(track, frame):
                 track.role = "staff"
                 logger.debug("Track %d classified as staff.", track.track_id)
 
-        return [t.track_id for t in track_result.active_tracks if t.role == "staff"]
+        return [t.track_id for t in track_result.active_tracks if t.role in ("staff", "sales_person")]
 
     def _is_staff(self, track: TrackState, frame: Optional[np.ndarray]) -> bool:
+        if self.mode == "face":
+            return bool(getattr(track, "employee_code", None)) or track.role in ("staff", "sales_person")
         if self.mode == "manual":
             return track.track_id in self.manual_ids
         if self.mode == "zone":
@@ -119,7 +121,7 @@ class StaffMetrics:
     working_ratio: float = 0.0
     max_staff: int = 0
     avg_staff: float = 0.0
-    per_staff: Dict[int, Dict[str, float]] = field(default_factory=dict)
+    per_staff: Dict[int, Dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -150,8 +152,8 @@ class StaffAnalytics(BaseAnalyzer):
         ts = track_result.timestamp
         dt = (ts - self._last_ts).total_seconds() if self._last_ts else 0.0
 
-        staff = [t for t in track_result.active_tracks if t.role == "staff"]
-        customers = [t for t in track_result.active_tracks if t.role == "customer"]
+        staff = [t for t in track_result.active_tracks if t.role in ("staff", "sales_person")]
+        customers = [t for t in track_result.active_tracks if t.role in ("customer", "visitor")]
         current_staff = len(staff)
         cust = customer_count if customer_count is not None else len(customers)
 
@@ -191,6 +193,8 @@ class StaffAnalytics(BaseAnalyzer):
                 "attendance_seconds": round(state.duration_seconds, 1),
                 "working_seconds": round(self._working.get(tid, 0.0), 1),
                 "idle_seconds": round(self._idle.get(tid, 0.0), 1),
+                "employee_code": getattr(state, "employee_code", None),
+                "name": state.global_person.display_name if getattr(state, "global_person", None) else f"Track #{tid}",
             }
             for tid, state in self._states.items()
         }
